@@ -42,8 +42,6 @@
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
-#include <zilk_core/node/read_meter.hpp>  // the device inflight meter
-#include <zilk_core/node/prewake.hpp>     // --prewake
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
@@ -52,7 +50,6 @@
 #include <zilk_core/node/warm_recorder.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
-#include <zilk_core/node/write_coalescing.hpp>
 
 namespace zilkworm::host {
 
@@ -104,15 +101,10 @@ class BlockPipeline {
         std::function<void(unsigned, const evmc::address&, const evmc::bytes32&)> spec_read_probe_for_test;
         //! --spec-scout: called on the reading thread for every placeholder a scout run is answered. Must not throw.
         std::function<void()> scout_placeholder_for_test;
-        //! --io-width-choices: called on the engine thread with the number of prefetch readers a block runs (once per
-        //! block whose prefetch had jobs).
-        std::function<void(unsigned)> prefetch_width_probe_for_test;
         //! --spec-scout: every scout-mode code read is a placeholder, even a cached one (accounts stay real).
         bool scout_code_miss_for_test{false};
         //! --pass-ahead: the engine thread holds this long after starting the walker (a long raced tx).
         uint32_t pass_ahead_hold_us{0};
-        //! --walker-never: the engine thread holds this long after starting the walker (before the pass).
-        uint32_t walker_never_hold_us{0};
         //! --nocap-ahead: the serial pass sleeps this long after it starts a walk (so the walk is seen to finish).
         uint32_t nocap_ahead_hold_us{0};
         //! Treat every Nth block whose execution applied captures (or used the node cache)
@@ -205,11 +197,6 @@ class BlockPipeline {
         //! could not hold a slot each in the database's reader table (the
         //! pool's threads keep one for life): see fit_reader_budget.
         unsigned prefetch_threads{16};
-        //! --io-width-choices: each block draws one of these as the most prefetch readers and warming threads that take
-        //! work (its own salted hash of its number, uniform, independent of the other arms); the rest idle for the block,
-        //! no thread churn. Caps prefetch_threads and warm_width (and the after-reply drain's kWarmLateWidth). VALID
-        //! line io_w. Empty = off: every thread, as without the flag. Entries >= 1.
-        std::vector<unsigned> io_width_choices;
         //! Speculatively execute the block's transactions on this many threads
         //! against the parent state before the real, serial execution, purely
         //! to pull their read set (flat rows and code) into the page cache and
@@ -239,7 +226,7 @@ class BlockPipeline {
         //! (docs/host-exec/speed-loop.md, "Drive queue-depth probe"). 0: no limit, every thread that is done warms.
         unsigned warm_width{24};
         //! Re-speculation (respec.hpp). Needs a speculative pass with reuse (reuse_mode), and the serial pass started only
-        //! once every worker has run (no exec_start_cap_ms/_us/_us_choices; with the race it plans on the captures that
+        //! once every worker has run (no exec_start_cap_us; with the race it plans on the captures that
         //! have published): else the block gets respec_mode 2 on the
         //! VALID line and runs as if off. The transactions whose first capture the version map says will fail its check are
         //! run again on `respec_threads` threads of their own, against the state the earlier ones are predicted to leave,
@@ -257,17 +244,6 @@ class BlockPipeline {
         //! it saves; the budget is for a thread that is not getting the CPU.
         uint32_t respec_wait_limit_us{1000};
         uint32_t respec_wait_budget_us{6000};
-        //! --respec-claim-grace-us: when the serial pass finds a queued second capture -- under the race it can reach a
-        //! transaction before a thread has claimed the job -- it gives the threads this long (microseconds; 0: never, the
-        //! pass takes the job at once as it always did) to claim it, and then waits for the run as it waits for one that
-        //! is being made. The wait spends `respec_wait_budget_us`. A claim saves the pass its execution of the
-        //! transaction; an expired grace costs its time and changes nothing.
-        uint32_t respec_claim_grace_us{0};
-        //! --never-meter: step 0 of the predicted-no-job walker. Per never-queued serial re-execution, the VALID
-        //! line's `reexec_tx` row adds the plan's reason it got no job (ReuseTable::NeverWhy), the lead from the
-        //! plan's decision to the loop's arrival, and the run's wall (w, ld, ru). Needs --log-detail; nothing
-        //! reads it, the default path is unchanged.
-        bool never_meter{false};
         //! --respec-late-sweep: with the race the plan's sweep finds only the first captures published by the cap, and
         //! the transactions whose workers are still running get no prediction and no second capture -- the serial pass
         //! executes them (the "missed" of the VALID line). On, the sweep is kept going after the cap, on a thread of the
@@ -281,18 +257,12 @@ class BlockPipeline {
         //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
         //! (late_sweep). Wins over respec_late_sweep.
         bool respec_late_sweep_random{false};
-        //! --respec-plan-begin-early: the re-speculation plan's set-up (the table's round-two slots, the maps' room,
-        //! the callbacks) runs on the engine thread inside the spec barrier's wait, where it is idle, instead of after
-        //! it; the sweep follows the barrier, so the plan is the same except that a block the cap releases sweeps
-        //! up to the set-up's wall earlier (more captures left to the late sweep). A plan that then cannot run is
-        //! undone. Needs --respec and a speculative pass. Random: per block, VALID line respec_plan_early 0/1,
-        //! meter us.parts respec_begin_us (respec_map_us stays the plan's whole wall).
-        bool respec_plan_begin_early{false}, respec_plan_begin_early_random{false};
+
         //! --sweep-in-wait: in the spec barrier's wait, on the engine thread, each first capture that has published has
         //! its writes prepared for the version map (VersionMap::prepare: the diff's index, the code's hash, the map's
         //! places); the plan's sweep at the release applies them in transaction order instead of inserting, and predicts
         //! as always, so its predicted and queued sets are the ones without the flag. The plan's set-up runs in the wait
-        //! too (as --respec-plan-begin-early's). Needs --respec and a speculative pass. Random: per block, VALID line
+        //! too. Needs --respec and a speculative pass. Random: per block, VALID line
         //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us (--sweep-meter).
         bool sweep_in_wait{false}, sweep_in_wait_random{false};
         //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
@@ -327,9 +297,6 @@ class BlockPipeline {
         //! --respec-job-gas random: each block draws limit/used (a hash of its number); its VALID line says which (job_gas).
         //! Wins over respec_job_gas_used.
         bool respec_job_gas_random{false};
-        //! --sweep-meter: the plan's sweep metered (us.parts respec_sw_*, four spans of respec_map_us). Default off:
-        //! the reading costs the sweep ~4 clock reads per transaction (~0.03 ms a block).
-        bool sweep_meter{false};
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are
@@ -369,23 +336,16 @@ class BlockPipeline {
         //! dir's cap-adapt.bin, which the CLI derives). Empty = no persistence.
         std::string exec_cap_table;
         //! Release the serial execution once the speculative pass has run this long, instead of waiting for the
-        //! slowest worker; the rest keep running alongside it. With the race (--spec-race) the release is at this
-        //! cap (4 ms when it is unset). 0 = no cap.
-        uint32_t exec_start_cap_ms{0};
-        //! The same cap in microseconds (--exec-start-cap-us); wins over exec_start_cap_ms. Every cap is counted from
+        //! slowest worker; the rest keep running alongside it (--exec-start-cap-us). Every cap is counted from
         //! the start of the speculation stage (before its setup; us.spec_setup is the part of it before the launch). 0 = release at once, the
-        //! workers run beside the serial pass. Unset: exec_start_cap_ms (the race's 4 ms when that is 0 too).
+        //! workers run beside the serial pass. Unset: the race's 4 ms, when the race is on.
         std::optional<uint32_t> exec_start_cap_us;
-        //! --exec-start-cap-us-choices: each block draws one of these as its cap (its own salted hash, uniform, independent
-        //! of the other arms) and the VALID line says which (cap_us). Wins over exec_start_cap_us. Empty = off.
-        std::vector<uint32_t> exec_start_cap_us_choices;
         //! Keep what the speculative pass produced per transaction and let the
         //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
         //! and compare; changes nothing), 2 = apply (a capture whose every
         //! observation still holds is applied instead of executed).
         uint8_t reuse_mode{0};
-        //! With reuse on (--reuse-speculation on): release the serial pass at the barrier's cap (exec_start_cap_us_choices,
-        //! exec_start_cap_us, exec_start_cap_ms, 4 ms when all are unset) instead of waiting for every worker, and let it run beside the workers still
+        //! With reuse on (--reuse-speculation on): release the serial pass at the barrier's cap (exec_start_cap_us, 4 ms when it is unset) instead of waiting for every worker, and let it run beside the workers still
         //! going: it takes each capture as it is published, waits -- at most spec_race_wait_us, and
         //! spec_race_budget_us in all for a block -- for one that is still being made (ReuseTable::capture_for_serial),
         //! and executes what no worker has begun. What the workers go on to publish behind it is never read. The
@@ -414,20 +374,12 @@ class BlockPipeline {
         //! --pass-ahead (needs the serial race and the re-speculation): while the pass races a tx, one walker runs the
         //! txs after it on the version map; the pass tries what it made first (respec.hpp walk_ahead). Random: VALID `pa`.
         bool pass_ahead{false}, pass_ahead_random{false};
-        //! --walker-never (needs the re-speculation): from the plan on, one thread runs the never-queued txs in order on the
-        //! version map, no gas cap; the pass checks what it made first (respec.hpp walk_never). Random: VALID `wn`.
-        bool walker_never{false}, walker_never_random{false};
         //! With reuse on: a field is compared only where the transaction
         //! observed it. EIP-7702 authorizations no longer make every field of every
         //! account exact (the authorities' nonces still are), and the sender's
         //! balance is its validation threshold, not a read. Off: the exact sender
         //! balance and the strict EIP-7702 check, as before.
         bool reuse_per_field{false};
-        //! --prewake: wake the idle per-block threads (the speculative/front/respec
-        //! pools, the certain readers, the early folds) at a newPayload request's first
-        //! bytes, so their cores have left the deep C-states of an idle wait before the
-        //! work arrives, and touch engine_cpu from a pinned thread. Off: nothing.
-        Prewake::Mode prewake{Prewake::Mode::kOff};
         //! Pin the thread that executes blocks to this CPU (-1 = no pinning)
         //! while it executes one: the serial pass gets a core of its own while
         //! the speculative workers run beside it. The threads it starts leave
@@ -453,9 +405,9 @@ class BlockPipeline {
         //! --pool-warm-max-age n: leave out of pre-execution a transaction older than n heads since
         //! the pool added it (0 = no cap; the pool keeps it).
         uint32_t pool_warm_max_age{0};
-        //! --pool-warm-dump n: at a head whose prewarm budget ran out, print what the rounds selected
-        //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool. 0 off.
-        uint32_t pool_warm_dump{0};
+        //! Config::pool_warm_dump (10): at a head whose prewarm budget ran out, print what the rounds selected
+        //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool.
+        uint32_t pool_warm_dump{10};
         std::function<void(const std::string&)> pool_warm_dump_sink;  //!< test only: default is the log
         //! --absent-filter off|on|verify: the absence filter over the store's flat
         //! keys (absence_filter.hpp). on: a flat-cache miss it answers "absent"
@@ -512,12 +464,7 @@ class BlockPipeline {
         //! process's RSS and a reserve, clamped, and it drops to the floor
         //! while the kernel reports memory-pressure stalls.
         bool catchup_commit_mem_auto{false};
-        //! Meter, for every block that lands, how many of its trie-node, account and slot row writes the 8 and the 32
-        //! blocks before it also made: the share a node that commits every K blocks would not have to write
-        //! (write_coalescing.hpp). Runs on the commit thread once the commit has landed: about 1 ms and 10-20 MB. The
-        //! figures ride the next VALID line. The next block's execute() joins that thread, so with blocks back to back
-        //! (a catch-up) the ms is on the way, which is why it is off unless asked for.
-        bool coalesce_meter{false};
+        //! The pool's sender pass (the parallel_for before the speculative
         //! Free what a block held (its state, its node cache, its reuse table, ...) on a background
         //! thread once the block has been answered VALID, instead of before execute() returns
         //! (reaper.hpp; ~4 ms of every block on mainnet). A block that is not answered VALID, one that
@@ -527,7 +474,6 @@ class BlockPipeline {
         //! Meter the serial pass (ReuseTable::ser): per block, nanosecond totals of its laps and counts of the keys it
         //! reads, which ride the VALID line as "ser_*" in "us"."parts". A handful of clock reads per transaction (the
         //! line says what a mark costs: ser_mark_ns), on by default; off, the serial pass reads no clock for it.
-        bool serial_meter{true};
         //! The account trie's fold on the helper pool, split over the root's children (--parallel-account-fold; the argument
         //! is in dev/parallel_folds.hpp). It rides the workers of --parallel-folds (parallel_folds_setting): without them it
         //! does nothing (acct_fold_mode 2 on the VALID line). The root, the rows and their order, the unlinks, the nodes the
@@ -565,10 +511,6 @@ class BlockPipeline {
         //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. Random: per
         //! block, VALID line fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
         bool fold_warm{false}, fold_warm_random{false};
-        //! --warm-join-meter: the warm items in hand at the pre-root join (blocks with pf_join >= 0.3 ms), each
-        //! kind/gas/us past the stop, and the fold/root hits on the node-cache fills it made after the stop.
-        //! Step 0 of design/replan-1212.md §2.2. Atomics on the path; VALID line "wjm" object. Needs the full line.
-        bool warm_join_meter{false};
         //! --warm-stream: a worker publishes its run's new keys' paths every 32 keys inside the run (<= 4096 a run), to the
         //! written class (the journal fills at the tx's end), and at a race cancel; the pass's own runs feed an SPSC ring that a stream thread offers to the read-only queue
         //! (--warm-reads now only). Cache-only. Random: per block. VALID line `ws`.
@@ -578,20 +520,6 @@ class BlockPipeline {
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
         //! warm_late_keys/us.
         bool warm_reads_late{false}, warm_reads_random{false};
-        //! How much of the VALID line to print (--log-detail): true, the full line (the
-        //! default, and the tests' line); false, the short one -- verdict, block,
-        //! arrival/exec, gas, witness bytes, txs, the cache hit/miss and reuse totals,
-        //! the us stretches, majflt. The detail members (us.parts with its ser_*,
-        //! respec_* and commit_* meters, coalesce, shared_load, db, and the other
-        //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
-        //! lists both shapes member by member.
-        bool log_detail{true};
-        //! --read-meter on: sample the store device's inflight reads (1 in 16 engine DB reads) and print
-        //! crit_samples/crit_inflight. Off (the default): no pread; --log-detail alone prints nothing of it.
-        bool read_meter{false};
-        //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
-        //! at least this, microseconds (plan 5's episode label).
-        uint32_t fa_episode_us{1500};
         //! --rebase-acct: the account path's DB-answered probes sit in the flat stores (probe_slots.hpp) instead
         //! of the nested per-address containers; random: per block, by the number, and the VALID line says which.
         bool rebase_acct{false}, rebase_acct_random{false};
@@ -607,7 +535,7 @@ class BlockPipeline {
         //! --spec-scout: a chain with a non-pool transaction runs first on a backend that never blocks -- a flat
         //! miss queues the key to the certain readers and answers a placeholder -- and a run that saw one is
         //! discarded and run again (spec_pass.cpp). Random: per block (VALID `scout`); auto: on while the EWMA of
-        //! the faulting cold reads' us per major fault, with hysteresis (scout_auto_step; needs log_detail).
+        //! the faulting cold reads' us per major fault, with hysteresis (scout_auto_step).
         enum class Scout : uint8_t { kOff, kOn, kRandom, kAuto };
         Scout spec_scout{Scout::kOff};
         unsigned spec_scout_readers{8};  //!< the certain pool's readers with the scout on (4 otherwise); in the reader budget
@@ -627,10 +555,6 @@ class BlockPipeline {
         //! ext_lookups/ext_willneed_kib.
         ExtentPrefault extent_prefault{ExtentPrefault::kOn};
         bool extent_prefault_random{false};
-        //! --overcap-chains: a sender chain whose declared gas sums over the cap is admitted with its gas clamped to it
-        //! on one fresh worker, which stops the chain once its gas used passes the cap (a valid block never trips it).
-        //! Random: per block, VALID line `overcap`, meters us.parts overcap_{chains,txs_run}.
-        bool overcap_chains{false}, overcap_chains_random{false};
         //! --chain-warm: each later tx (pos >= 1) of a chain whose later txs each declare >= chain_warm_min_gas and whose
         //! gas limits sum >= chain_warm_chain_gas also runs warm-only on an idle worker: pre-block state, sender nonce set
         //! to the tx's, balance raised to the tx's max cost if short; no capture, only cache fills read from the db.
@@ -655,13 +579,6 @@ class BlockPipeline {
         //! learned on every such block, the arm only decides which transactions are walked.
         bool nocap_ahead_adapt{false}, nocap_ahead_adapt_random{false};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
-        //! --pool-senders: the front pass takes the sender the pool recovered when it admitted a
-        //! transaction instead of recovering it again -- the hash is keccak of the transaction's own
-        //! bytes, so a held hash is the same signed bytes and the same sender (every 64th is
-        //! recomputed; one that disagrees, or whose recovery fails, is dropped and recovered here).
-        //! Needs --front-overlap.
-        //! Random: per block, VALID line `pool_senders`, meters us.pool_sender_{hits,bad}.
-        bool pool_senders{false}, pool_senders_random{false};
     };
 
     BlockPipeline(HostDb& db, Config cfg);
@@ -684,7 +601,7 @@ class BlockPipeline {
     //! The VALID line's "warmrec" object with its leading comma; empty with --warm-record off.
     std::string warmrec_json() { return warm_rec_ ? warm_rec_->json() : std::string{}; }
     WarmRecorder* warm_rec_for_test() noexcept { return warm_rec_.get(); }
-    //! The engine API calls this once the pool has dropped a VALID block's transactions (--pool-warm-dump reads it).
+    //! The engine API calls this once the pool has dropped a VALID block's transactions (Config::pool_warm_dump reads it).
     void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
 
     //! A payload in flight: entered at its arrival (engine_api, before the decode)
@@ -709,13 +626,8 @@ class BlockPipeline {
         BlockPipeline& p_;
     };
 
-    //! The config this pipeline was made with (read-only: EngineApi reads
-    //! log_detail to shape the VALID line).
+    //! The config this pipeline was made with (read-only).
     const Config& config() const noexcept { return cfg_; }
-
-    //! --prewake's waker (null when off): the HTTP server calls request_start() at
-    //! the first bytes of an engine_newPayload request.
-    Prewake* prewake() noexcept { return prewake_.get(); }
 
     //! Hashes of transactions in the next block that the pool has already
     //! pre-executed on the current head; execute() leaves them out of its own
@@ -986,7 +898,6 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
-    ReadMeter read_meter_;  // the device inflight meter (--read-meter with --log-detail)
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     std::atomic<bool> overlay_quiet_{true};  //!< no batched catch-up block since the last drained per-block start
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
@@ -1107,7 +1018,6 @@ class BlockPipeline {
     }
     //! The write-coalescing meter's tables. Written by the thread that commits, after a commit has landed; read by
     //! execute() once it has joined that thread (the report is also under a lock of its own).
-    WriteCoalescingMeter coalesce_;
     //! What one lap mark of the serial pass's meter costs here, measured when the pipeline is made (0: meter off).
     uint32_t serial_mark_ns_{0};
 
@@ -1198,8 +1108,6 @@ class BlockPipeline {
     uint64_t certain_skip_block_{0};
     bool certain_skip_set_{false};
     std::atomic<uint64_t> executing_block_{0};
-    //! --prewake's waker, before the pools: they attach to it (null when off).
-    std::unique_ptr<Prewake> prewake_;
     //! Workers for the per-block parallel passes (senders, speculation,
     //! prefetch), kept across blocks.
     std::unique_ptr<ThreadPool> pool_threads_;
@@ -1222,8 +1130,6 @@ class BlockPipeline {
     void sdrv_loop_();
     void front_run_(FrontPass::State& st);
     void front_stream_run_(FrontPass::State& st);
-    //! --pool-senders: fill the pass's sender per hash the pool holds (the driver thread, after phase A).
-    void front_pool_senders_(FrontPass::State& st);
     //! --p4-certain: after a front pass's senders, hand its certain keys to the reader pool (the driver thread).
     void certain_front_(FrontPass::State& st);
     //! The threads of the re-speculation (Config::respec_threads; null when it is off), and the thread that drives them

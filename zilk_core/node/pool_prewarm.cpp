@@ -23,7 +23,7 @@
 #include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
 #include <zilk_core/core/rlp/decode.hpp>
 #include <zilk_core/node/db_trace.hpp>            // --db-trace roles
-#include <zilk_core/node/pool_warm_dump.hpp>  // --pool-warm-dump
+#include <zilk_core/node/pool_warm_dump.hpp>  // Config::pool_warm_dump
 #include <zilk_core/print.hpp>                  // sys_println
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_buckets.hpp>  // SpecBuckets, the round's split
@@ -43,7 +43,7 @@ void BlockPipeline::pool_loop_() {
     uint64_t budget_head = 0;
     size_t budget_left = 0;
     bool again = false;  // the last round filled its batch: run the next one without waiting
-    pool_dump::Sel head_sel, dumped;  // --pool-warm-dump: this head's selection so far, the last dumped one
+    pool_dump::Sel head_sel, dumped;  // Config::pool_warm_dump: this head's selection so far, the last dumped one
     uint64_t dump_head = 0, last_dump_head = 0;
     bool landed_due = false;
     const auto dump_out = [this](const std::string& s) {
@@ -93,10 +93,10 @@ void BlockPipeline::pool_loop_() {
         const TxPool::WarmPolicy pol{.max_age = cfg_.pool_warm_max_age};
         auto entries = pool_->to_warm(head.number, round_cap, intx::uint256{head_base_fee_lo_.load()}, pol);
         if (entries.empty()) continue;
-        pool_dump::Sel cold;    // --pool-warm-dump: those entries
+        pool_dump::Sel cold;    // Config::pool_warm_dump: those entries
         for (const auto& e : entries) {
             if (e->warmed_at == head.number) continue;
-            if (cfg_.pool_warm_dump > 0) cold.push_back(e);
+            cold.push_back(e);
         }
         const auto t0 = clock::now();
         pool_round_.store(true, std::memory_order_relaxed);
@@ -254,7 +254,7 @@ void BlockPipeline::pool_loop_() {
             }
             pool_->mark_warmed(entries, head.number);
             budget_left -= std::min(budget_left, entries.size());
-            if (cfg_.pool_warm_dump > 0) {
+            {
                 head_sel.insert(head_sel.end(), cold.begin(), cold.end());
                 if (budget_left == 0 && !landed_due &&
                     (last_dump_head == 0 || head.number >= last_dump_head + cfg_.pool_warm_dump)) {

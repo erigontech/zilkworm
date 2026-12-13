@@ -46,7 +46,6 @@
 #include <zilk_core/node/host_backend_db.hpp>  // DbHostBackend
 #include <zilk_core/node/spec_chains.hpp>  // SpecChains
 #include <zilk_core/node/warm_queue.hpp>  // WarmQueue, WarmSlot, summarize
-#include <zilk_core/node/warm_join_meter.hpp>  // WarmJoinMeter (--warm-join-meter)
 
 namespace zilkworm::host {
 
@@ -103,7 +102,6 @@ struct alignas(64) SpecSlot {
     std::chrono::steady_clock::time_point end{};  //!< when it finished its last run; unset for a thread that ran no transaction
     std::chrono::nanoseconds busy{};              //!< the time inside the chains it was given
     uint32_t txs{0};                              //!< transactions it ran
-    uint32_t overcap_txs{0};                      //!< of them, those of a chain admitted over the cap (--overcap-chains)
     uint64_t max_tx_gas{0};                       //!< the heaviest gas limit among them
 };
 
@@ -113,29 +111,10 @@ inline bool respec_enabled(const BlockPipeline::Config& c) noexcept {
     return c.respec && c.respec_threads > 0 && c.reuse_mode != 0 && c.prewarm_threads > 1;
 }
 
-//! The block's release cap in microseconds when one is asked for: a draw from the choices (its own salted hash of the number,
-//! independent of the other arms), else the fixed one; unset: the ms cap / the race's default.
-inline std::optional<uint32_t> exec_cap_us_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    if (c.exec_start_cap_us_choices.empty()) return c.exec_start_cap_us;
-    return c.exec_start_cap_us_choices[exec_start_cap_arm(number, c.exec_start_cap_us_choices.size())];
-}
-
-
-//! --io-width-choices: the block's cap on the prefetch readers and warm threads that take work (its own salted hash of
-//! the number); 0: no cap, every thread, as without the flag.
-inline unsigned io_width_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    if (c.io_width_choices.empty()) return 0;
-    return c.io_width_choices[io_width_arm(number, c.io_width_choices.size())];
-}
 
 //! The block's late-sweep arm: the flag, or under --respec-late-sweep random a draw by the number (independent of the cap's).
 inline bool late_sweep_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.respec_late_sweep_random ? late_sweep_arm(number) : c.respec_late_sweep;
-}
-
-//! The block's plan-begin-early arm: the flag, or under --respec-plan-begin-early random a draw by the number.
-inline bool plan_begin_early_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.respec_plan_begin_early_random ? plan_begin_early_arm(number) : c.respec_plan_begin_early;
 }
 
 //! The block's sweep-in-wait arm: the flag, or under --sweep-in-wait random a draw by the number.
@@ -153,11 +132,6 @@ inline bool pass_ahead_for(const BlockPipeline::Config& c, uint64_t number) noex
     return c.pass_ahead_random ? pass_ahead_arm(number) : c.pass_ahead;
 }
 
-//! The block's walker-never arm: the flag, or under --walker-never random a draw by the number.
-inline bool walker_never_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.walker_never_random ? walker_never_arm(number) : c.walker_never;
-}
-
 //! The block's map3-async arm: the flag, or under --map3-async random a draw by the number.
 inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.map3_async_random ? map3_async_arm(number) : c.map3_async;
@@ -166,11 +140,6 @@ inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noex
 //! The block's fed-defer arm: the flag, or under --fed-defer random a draw by the number.
 inline bool fed_defer_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.fed_defer_random ? fed_defer_arm(number) : c.fed_defer;
-}
-
-//! The block's over-cap-chains arm: the flag, or under --overcap-chains random a draw by the number.
-inline bool overcap_chains_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.overcap_chains || (c.overcap_chains_random && overcap_chains_arm(number));
 }
 
 //! The block's job-gas arm: the flag, or under --respec-job-gas random a draw by the number (1 = used).
@@ -319,10 +288,9 @@ struct SpecPass {
 
     //! The pass: the block's sender chains and what the workers are given (spec_chains.hpp), the launcher
     //! thread that sets the pool on them, and the barrier wait -- released when every worker has run, or at
-    //! the cap (the race: --exec-start-cap-ms, --spec-race). The caller judged the block worth speculating
-    //! (`lim`). `io_width` is the block's --io-width-choices cap (0: none): the warming's queue widths are
-    //! lowered to it.
-    void launch(const SpecLimits& lim, clock::time_point t_pre, unsigned io_width = 0);
+    //! the cap (the race: --exec-start-cap-us, --spec-race). The caller judged the block worth speculating
+    //! (`lim`).
+    void launch(const SpecLimits& lim, clock::time_point t_pre);
 
     //! Stops and joins the re-speculation's threads, as execute() did wherever the block moved on without
     //! them (and as the dtor does on every way out).
@@ -346,8 +314,7 @@ struct SpecPass {
     //! `rwo`: the block is --root-writes-only, so the fold reads no read-only path: a now-mode read-only drain is cut too.
     void join_launcher(bool rwo = false) {
         stop_stream();  // its thread is a producer the drains below wait for
-        if (wjm != nullptr) wjm->stop();  // the items in hand are post-stop from here (--warm-join-meter)
-        if (cfg.log_detail && chain_warm_stop.load(std::memory_order_relaxed) == 0) {
+        if (chain_warm_stop.load(std::memory_order_relaxed) == 0) {
             join_stop_ns.store(clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         }
         chain_warm_stop.store(1, std::memory_order_relaxed);  // a warm-only run is moot past the serial pass
@@ -385,18 +352,11 @@ struct SpecPass {
 
     //! --pass-ahead: the walker over the txs after a raced one (respec.hpp walk_ahead), one at a time.
     void launch_ahead(silkworm::RespecRun& run, size_t from) noexcept;
-    //! --walker-never: its thread from the plan on (respec.hpp walk_never).
-    void launch_never(silkworm::RespecRun& run) noexcept;
     void stop_ahead() noexcept {
         ahead_cancel.store(true, std::memory_order_relaxed);
-        if (never_thread.joinable()) {
-            reuse_table->pass_all_ahead();  // its run in progress aborts (watched slot)
-            never_thread.join();
-        }
         if (ahead_thread.joinable()) ahead_thread.join();
     }
     std::thread ahead_thread;
-    std::thread never_thread;
     std::atomic<bool> ahead_cancel{false};
     std::atomic<bool> ahead_busy{false};
 
@@ -454,7 +414,7 @@ struct SpecPass {
     bool spec_race{false};                       //!< the barrier releases at the cap and the serial pass runs beside the workers
     bool shared_warm{false};                     //!< the shared queue runs, and every worker can warm from it at once
     bool late_class{false};                      //!< --warm-reads late for this block: the read-only paths warm after the reply
-    unsigned warm_width{0};                      //!< the width warm_queue ran with this block (--io-width-choices can lower Config's)
+    unsigned warm_width{0};                      //!< the width warm_queue ran with this block
     std::vector<prefetch::WarmSlot> warm_slots;  //!< each worker's own times, read after the join
     std::vector<SpecSlot> spec_slots;            //!< each worker's own figures, read after the join
     unsigned claimers = 0;
@@ -510,8 +470,6 @@ struct SpecPass {
     //! --log-detail: the join's stop, and the last end of a worker's chain_warm + drain (clock ns); pf_join_warm.
     std::atomic<int64_t> join_stop_ns{0}, warm_end_ns{0};
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
-    //! --warm-join-meter: the block's meter, null off. The workers wrap each warm item, the join stops it.
-    prefetch::WarmJoinMeter* wjm{nullptr};
     //! --warm-stream: the block's arm (launch); a worker publishes every kStreamEvery keys inside a run, <= kStreamMax.
     static constexpr uint32_t kStreamEvery = 32;
     static constexpr size_t kStreamMax = 4096;
@@ -536,7 +494,7 @@ struct SpecPass {
   private:
     bool launch_respec(silkworm::RespecRun& run);
     void worker(unsigned t);
-    void chain_warm(const HostDb::Txn& txn, unsigned t);
+    void chain_warm(const HostDb::Txn& txn);
     void stream_pass() noexcept;
     void start_stream() noexcept;
 };

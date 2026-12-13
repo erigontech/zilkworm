@@ -426,29 +426,6 @@ class VersionMap {
         return true;
     }
 
-    //! --walker-never: `cap` replaces tx's versions as kAhead, never over what the pass said (kReal). False: unchanged.
-    bool supersede_ahead(uint32_t tx, const TxCapture& cap) {
-        std::lock_guard lk{mu_};
-        if (!dynamic_ || tx >= refs_.size() || source_[tx] == Source::kReal) return false;
-        gen_.fetch_add(1, std::memory_order_relaxed);
-        std::vector<AcctHist*> dirty;
-        for (const KeyRef& r : refs_[tx]) {
-            if (r.is_slot) {
-                const auto it = slots_.find(respec_detail::SlotKey{r.addr, r.key});
-                if (it != slots_.end()) erase_tx(it->second.v, tx);
-            } else if (const auto it = accts_.find(r.addr); it != accts_.end()) {
-                if (erase_tx(it->second.v, tx)) dirty.push_back(&it->second);
-            }
-        }
-        refs_[tx].clear();
-        source_[tx] = Source::kAhead;
-        add_versions(tx, cap, false, &dirty);
-        std::sort(dirty.begin(), dirty.end());
-        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
-        for (AcctHist* h : dirty) refold(*h);
-        return true;
-    }
-
     //! The late sweep's step for one transaction (--respec-late-sweep): the first capture that the plan's sweep had
     //! found unpublished, now that it is there. The prediction is asked of the state BEFORE the transaction --
     //! predict_at, under the lock: the map already holds versions of transactions after it, which the plan's sweep put
@@ -649,11 +626,10 @@ class VersionMap {
     }
 
   private:
-    //! Whose versions a transaction's are: its first capture's, its second's, what the serial pass did, or a
-    //! --walker-never capture (stays like kReal against first captures; the pass's real and a newer one replace it).
-    enum class Source : uint8_t { kFirst, kSecond, kReal, kAhead };
-    //! What the pass or the walker said tx did: no first capture goes over it. Under the lock.
-    bool said(uint32_t tx) const noexcept { return source_[tx] == Source::kReal || source_[tx] == Source::kAhead; }
+    //! Whose versions a transaction's are: its first capture's, its second's, or what the serial pass did.
+    enum class Source : uint8_t { kFirst, kSecond, kReal };
+    //! What the pass said tx did: no first capture goes over it. Under the lock.
+    bool said(uint32_t tx) const noexcept { return source_[tx] == Source::kReal; }
     //! The lock of a map that is changed while it is read; none otherwise.
     struct Guard {
         explicit Guard(const VersionMap& m) {
@@ -1227,7 +1203,7 @@ class RespecRun {
         dep_off_.push_back(0);
         deps_.clear();
         deps_.reserve(n * kMaxDeps);  // a job has at most kMaxDeps, and there are at most n jobs
-        cm_on_ = table_.meas;
+        cm_on_ = true;
         if (cm_on_) {
             try {
                 cm_tx_.reserve(n);
@@ -1253,7 +1229,7 @@ class RespecRun {
         map_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
     }
 
-    //! The sweep alone, after a plan_begin that ran earlier (--respec-plan-begin-early: in
+    //! The sweep alone, after a plan_begin that ran earlier (--sweep-in-wait: in
     //! the spec barrier's wait). What plan does after its plan_begin. map_ns is the
     //! plan's whole wall either way (the set-up wherever it ran, and the sweep).
     void plan_sweep() {
@@ -1282,7 +1258,7 @@ class RespecRun {
             if (prepared_[i] != 0) continue;
             const TxCapture* cap = table_.ready(i);
             if (cap == nullptr) continue;
-            const auto t0 = respec_detail::meter_mark(sw_meter_);
+            const auto t0 = respec_detail::meter_mark(true);
             try {
                 prep_[i] = map_.prepare(i, *cap);
                 prepared_[i] = 1;
@@ -1392,8 +1368,6 @@ class RespecRun {
 
     //! --sweep-meter: the plan sweep's split (us.parts respec_sw_*), ns, the plan's own sweep only (not the late one).
     //! Call before plan(). Off: the sweep reads no clock. On: ~4 clock reads per transaction (~0.03 ms a block).
-    void set_sweep_meter(bool v) noexcept { sw_meter_ = v; }
-    bool sweep_meter() const noexcept { return sw_meter_; }
     uint64_t sw_pred_ns() const noexcept { return sw_pred_ns_; }    //!< the read checks (predict_body)
     uint64_t sw_add_ns() const noexcept { return sw_add_ns_; }      //!< the map's inserts (add_versions, predict_add's or add's)
     uint64_t sw_deps_ns() const noexcept { return sw_deps_ns_; }    //!< the queued transactions' dependency scan
@@ -1431,11 +1405,11 @@ class RespecRun {
                 // the state before the transaction and leaves what the pass already said standing.
                 VersionMap::Spans spans;
                 p = map_.predict_add(tx, *cap, block_.transactions[cursor_], table_.per_field,
-                                     sw_meter_ ? &spans : nullptr, prep);  // --sweep-meter: checks and inserts apart
+                                     &spans, prep);  // the sweep's own split (us.parts respec_sw_*)
                 sw_pred_ns_ += spans.pred_ns;
                 sw_add_ns_ += spans.add_ns;
             } else {
-                const auto t_pred = respec_detail::meter_mark(sw_meter_);
+                const auto t_pred = respec_detail::meter_mark(true);
                 p = map_.predict(tx, *cap, block_.transactions[cursor_], table_.per_field);
                 sw_pred_ns_ += respec_detail::meter_since(t_pred);
             }
@@ -1443,7 +1417,7 @@ class RespecRun {
             if (p.conflict && !p.unmodelled && job_gas_ok(block_.transactions[cursor_], *cap)) {
                 // It runs after every writer it read from that is itself predicted to conflict, and only if each of them
                 // will be run (else what it reads from them is the stale value).
-                const auto t_deps = respec_detail::meter_mark(sw_meter_);
+                const auto t_deps = respec_detail::meter_mark(true);
                 queue = p.deps.size() <= kMaxDeps &&
                         std::all_of(p.deps.begin(), p.deps.end(), [&](uint32_t d) { return queued_[d] != 0; });
                 sw_deps_ns_ += respec_detail::meter_since(t_deps);
@@ -1454,18 +1428,11 @@ class RespecRun {
                 else if (!job_gas_ok(block_.transactions[cursor_], *cap)) gas_out_.fetch_add(1, std::memory_order_relaxed);
                 if (p.uncertain) uncertain_.fetch_add(1, std::memory_order_relaxed);
                 table_.predict(cursor_, queue);
-                // --never-meter: why the plan left a predicted conflict no job (the same order as gas_out above).
-                if (!queue && table_.never_meter) {
-                    table_.never_note(cursor_, p.unmodelled ? ReuseTable::kWhyUnmodelled
-                                                           : !job_gas_ok(block_.transactions[cursor_], *cap)
-                                                           ? ReuseTable::kWhyGas
-                                                           : ReuseTable::kWhyDep);
-                }
             }
             if (cm_on_ && (p.conflict || !p.deps.empty())) chain_note(tx, p);
             if (queue) {
                 if (by_used_ && block_.transactions[cursor_].gas_limit > kMaxJobGas) gas_in_.fetch_add(1, std::memory_order_relaxed);
-                const auto t_jobs = respec_detail::meter_mark(sw_meter_);
+                const auto t_jobs = respec_detail::meter_mark(true);
                 queued_[cursor_] = 1;
                 jobs_.push_back(tx);
                 deps_.insert(deps_.end(), p.deps.begin(), p.deps.end());
@@ -1473,7 +1440,7 @@ class RespecRun {
                 sw_jobs_ns_ += respec_detail::meter_since(t_jobs);
             }
             if (!late_sweep_) {
-                const auto t_add = respec_detail::meter_mark(sw_meter_);
+                const auto t_add = respec_detail::meter_mark(true);
                 map_.add(tx, *cap, p.conflict, prep);  // predict_add did this one already
                 sw_add_ns_ += respec_detail::meter_since(t_add);
             }
@@ -1512,11 +1479,6 @@ class RespecRun {
             if (p.unmodelled) unmodelled_.fetch_add(1, std::memory_order_relaxed);
             else if (!job_gas_ok(txn, cap)) gas_out_.fetch_add(1, std::memory_order_relaxed);
             table_.predict(tx, queue);
-            // --never-meter: no job -- unmodelled, over gas, or the pass had passed it (the late sweep's).
-            if (!queue && table_.never_meter) {
-                table_.never_note(tx, p.unmodelled ? ReuseTable::kWhyUnmodelled
-                                           : !job_gas_ok(txn, cap) ? ReuseTable::kWhyGas : ReuseTable::kWhyLatePast);
-            }
         }
         if (round3_) {  // the same base and the same marking, for the third round
             await_map3_fill();  // the plan's fill is in before a late one (the sweep's order without the flag)
@@ -1554,9 +1516,7 @@ class RespecRun {
             bool made = false;
             try {
                 if (probe != nullptr && *probe) (*probe)(tx);
-                const int64_t trace_t0 = ser_trace_now();
                 made = worker.run(tx, block_.transactions[tx], table_.slot2(tx));
-                if (made) table_.slot2(tx).stamp(trace_t0);
                 // What this run leaves is what the transactions that read from it must be run on: before it is published.
                 // While the late sweep is still going, which fills the maps beside these very threads, this supersede is
                 // what can make the predictions made after it differ from a plan that had the map to itself: they read
@@ -1627,9 +1587,7 @@ class RespecRun {
             bool made = false;
             try {
                 if (probe != nullptr && *probe) (*probe)(tx);
-                const int64_t trace_t0 = ser_trace_now();
                 made = worker.run(tx, block_.transactions[tx], table_.slot3(tx));
-                if (made) table_.slot3(tx).stamp(trace_t0);
             } catch (...) {
                 made = false;
             }
@@ -1694,7 +1652,7 @@ class RespecRun {
                r3_late_.load(std::memory_order_relaxed) + r3_left_.load(std::memory_order_relaxed);
     }
     uint64_t map_ns() const noexcept { return map_ns_; }
-    //! plan_begin's own wall: the set-up, wherever it ran (--respec-plan-begin-early: the barrier's wait).
+    //! plan_begin's own wall: the set-up, wherever it ran (--sweep-in-wait: the barrier's wait).
     uint64_t begin_ns() const noexcept { return begin_ns_; }
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
 
@@ -1803,154 +1761,8 @@ class RespecRun {
         }
     }
 
-    //! --walker-never, its own thread from the plan on: the never-queued txs (ReuseTable::never_queued) in order, any
-    //! gas, on `worker` over ahead_map(). One the map now says holds is left; one with a round-two writer still to
-    //! publish waits for it. A run aborts when the pass takes its tx (watched slot); a published capture goes in the
-    //! map as kAhead, never over what the pass fed. Each time the map moves, a published capture it now says
-    //! fails is taken back and run again. Rescans while the late sweep may still decide. Ends at `cancel`
-    //! (pass_all_ahead first), when nothing is left to the pass, or kNeverGasBudget spent. Only a help: the pass checks
-    //! what it takes.
-    void walk_never(RespecWorker& worker, const std::atomic<bool>& cancel) noexcept {
-        if (!worker.ok()) return;
-        auto& wn = table_.never_walk;
-        std::vector<uint8_t> seen;
-        std::vector<uint32_t> mine;   // published by this walker and not given back since (a retried tx comes late)
-        std::vector<uint8_t> owned;  // ... by tx
-        try {
-            seen.assign(n_, 0);
-            owned.assign(n_, 0);
-            mine.reserve(n_);
-        } catch (...) {
-            return;
-        }
-        const auto stop = [&] { return cancel.load(std::memory_order_relaxed) || spent_wn_ >= kNeverGasBudget; };
-        uint64_t gen_seen = UINT64_MAX;
-        for (unsigned it = 0; !stop(); ++it) {
-            if (never_loop_probe_for_test) never_loop_probe_for_test(it);
-            const bool last = sweep_done();  // a scan that starts after the sweep's end sees every decision
-            bool again = false;              // a tx another walker held: once more
-            const size_t cur = table_.serial_cursor();
-            for (auto tx = static_cast<uint32_t>(std::min<size_t>(cur, n_)); tx < n_ && !stop(); ++tx) {
-                if (seen[tx] != 0 || !table_.never_queued(tx)) continue;
-                seen[tx] = 1;
-                if (!block_.transactions[tx].authorizations.empty()) continue;  // a watched run's precondition
-                if (!table_.claim_ahead(tx)) {
-                    if (!table_.ahead_passed(tx)) seen[tx] = 0, again = true;
-                    continue;
-                }
-                if (never_one(worker, tx, false)) owned[tx] = 1, mine.push_back(tx);
-            }
-            // the map moved (the pass's feed, a late first capture, a second one): a published capture may be stale
-            bool pending = false, gone = false;
-            flush_fed3();  // --fed-defer: the pass's feed is in the map before it is asked
-            if (const uint64_t g = (round3_ ? map3_ : map_).generation(); g != gen_seen) {
-                gen_seen = g;
-                for (const uint32_t tx : mine) {
-                    if (stop()) break;
-                    if (table_.ahead_passed(tx)) continue;
-                    pending = true;
-                    if (!table_.reclaim_ahead(tx)) continue;  // the slot is the walker's while it looks
-                    if (!(never_stale_for_test ? never_stale_for_test(tx) : never_stale(tx))) {
-                        if (!table_.publish_ahead(tx, true)) wn.late.fetch_add(1, std::memory_order_relaxed);
-                        continue;
-                    }
-                    wn.redo.fetch_add(1, std::memory_order_relaxed);
-                    if (!never_one(worker, tx, true)) owned[tx] = 0, gone = true;  // the slot is not the walker's any more
-                }
-                if (gone) {
-                    mine.erase(std::remove_if(mine.begin(), mine.end(), [&](uint32_t t) { return owned[t] == 0; }),
-                               mine.end());
-                }
-            } else {
-                pending = std::any_of(mine.begin(), mine.end(), [&](uint32_t tx) { return !table_.ahead_passed(tx); });
-            }
-            if (last && !again && !pending) break;
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
-        }
-    }
-
-    //! Tests only: the walker's loop start (its count); a refresh's staleness answer; a run refused (tx, redo).
-    std::function<void(unsigned)> never_loop_probe_for_test;
-    std::function<bool(uint32_t)> never_stale_for_test;
-    std::function<bool(uint32_t, bool)> never_fail_for_test;
-
-    //! --walker-never: the gas its published runs may use per block.
-    static constexpr uint64_t kNeverGasBudget = 30'000'000;
-
   private:
     static constexpr size_t kNoJob = static_cast<size_t>(-1);
-
-    //! --walker-never: one run of claimed tx (`redo`: its published capture taken back). True: published.
-    bool never_one(RespecWorker& worker, uint32_t tx, bool redo) noexcept {
-        auto& wn = table_.never_walk;
-        const Transaction& txn = block_.transactions[tx];
-        const std::atomic<uint8_t>* mark = table_.ahead_mark(tx);
-        const auto passed = [&] { return mark->load(std::memory_order_acquire) == ReuseTable::kAheadPassed; };
-        const auto stop = [&] { return passed() || spent_wn_ >= kNeverGasBudget; };
-        bool tried = false, made = false;
-        try {
-            flush_fed3();
-            const TxCapture* best = redo ? nullptr : table_.best_capture(tx);
-            VersionMap::Prediction p;
-            if (best != nullptr) p = (round3_ ? map3_ : map_).predict_sync(tx, *best, txn, table_.per_field);
-            if (best == nullptr || p.conflict) {  // else the map says its capture holds now: left
-                // a round-two writer it reads still to publish: wait, else the run is stale
-                while (!stop() &&
-                       std::any_of(p.deps.begin(), p.deps.end(), [&](uint32_t d) { return table_.r2_pending(d); })) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(20));
-                }
-                if (!stop()) {
-                    flush_fed3();
-                    TxCapture& cap = table_.slot_ahead(tx);
-                    cap = TxCapture{};
-                    tried = true;
-                    table_.note_ahead(tx, ReuseTable::kPaNever);  // before the publish the pass may take
-                    made = never_fail_for_test && never_fail_for_test(tx, redo)
-                               ? false
-                               : worker.run(tx, txn, cap, mark, ReuseTable::kAheadPassed);
-                }
-            }
-        } catch (...) {
-            made = false;
-        }
-        // given back: no kPaNever left behind for another walker's capture of tx (set before the slot is free)
-        if (!made && (tried || redo)) table_.note_ahead(tx, ReuseTable::kPaRefused);
-        if (!table_.publish_ahead(tx, made)) {
-            if (tried) {
-                wn.late.fetch_add(1, std::memory_order_relaxed);
-                table_.note_ahead(tx, ReuseTable::kPaNeverLate);
-            }
-            return false;
-        }
-        if (!made) return false;
-        const TxCapture& cap = table_.slot_ahead(tx);
-        spent_wn_ += cap.gas_used;
-        if (!redo) wn.ran.fetch_add(1, std::memory_order_relaxed);
-        wn.gas.fetch_add(cap.gas_used, std::memory_order_relaxed);
-        try {  // into the map only once published (the pass had not taken tx); what the pass fed stays
-            if (round3_) {
-                if (fed_defer_) flush_fed3();
-                await_map3_fill();
-                if (map3_.supersede_ahead(tx, cap)) wake_stale(tx, cap);
-            } else {
-                map_.supersede_ahead(tx, cap);
-            }
-        } catch (...) {
-        }
-        return true;
-    }
-
-    //! --walker-never: the map now says tx's capture fails (what came before it moved). The slot is held (reclaimed).
-    bool never_stale(uint32_t tx) const {
-        try {
-            const VersionMap::Prediction p = (round3_ ? map3_ : map_).predict_sync(
-                tx, table_.slot_ahead_c(tx), block_.transactions[tx], table_.per_field);
-            return p.conflict && !p.unmodelled;
-        } catch (...) {
-            return false;
-        }
-    }
-    uint64_t spent_wn_{0};  //!< --walker-never: gas of its published runs (its thread only)
 
     //! --pass-ahead: txs the walker skips when the pass overtakes it, so that it is ahead again.
     static constexpr uint32_t kAheadLead = 8;
@@ -2070,8 +1882,7 @@ class RespecRun {
                 if (table_.state2(tx) != ReuseTable::kR2Queued) continue;
                 if (table_.serial_cursor() > tx) {
                     // The serial pass is past it: it would only be thrown away. Strictly past -- cursor == tx is the
-                    // pass AT the transaction (serial_reached is said before await2 asks, processor.cpp): its queued
-                    // job can still be claimed within the grace, and the pass waits for the run then.
+                    // pass AT the transaction (serial_reached is said before await2 asks, processor.cpp).
                     if (table_.skip2(tx)) late_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -2285,11 +2096,10 @@ class RespecRun {
     uint32_t plan_predicted_{0};     //!< what the plan's sweep had predicted (the late sweep's own is the difference)
     uint32_t plan_queued_{0};        //!< ...and queued
     uint64_t map_ns_{0};
-    uint64_t begin_ns_{0};   //!< plan_begin's own wall (--respec-plan-begin-early runs it in the barrier)
+    uint64_t begin_ns_{0};   //!< plan_begin's own wall (--sweep-in-wait runs it in the barrier)
     uint64_t late_ns_{0};    //!< the time the sweep took (plan's sweep alone in the early mode)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
     // --sweep-meter: the plan sweep's split (written by sweep_from alone, one thread).
-    bool sw_meter_{false};
     uint64_t sw_pred_ns_{0}, sw_add_ns_{0}, sw_deps_ns_{0}, sw_jobs_ns_{0};
     // --log-detail chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
     bool cm_on_{false}, cm_ok_{true};

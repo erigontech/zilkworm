@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// --pool-warm-dump: what a head's pool pre-execution selected when its budget ran out,
+// Config::pool_warm_dump (10): what a head's pool pre-execution selected when its budget ran out,
 // and which of it had left the pool by the next head (a block took it, or it expired).
 
 #pragma once

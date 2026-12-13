@@ -39,9 +39,6 @@ inline constexpr bool kPrecompileCache = true;
 inline constexpr bool kSweepInWait = true;
 inline constexpr bool kPassAhead = true;
 inline constexpr uint32_t kPoolWarmMaxAge = 16;
-inline constexpr bool kCoalesceMeter = true;
-inline constexpr bool kSweepMeter = true;
-inline constexpr uint32_t kPoolWarmDump = 10;
 // Node options outside Config (the store and the caches).
 inline constexpr bool kMdbxLifo = true;
 inline constexpr uint32_t kMdbxSyncEvery = 8;
@@ -62,8 +59,6 @@ inline constexpr bool kRebaseAcct = true;
 inline constexpr bool kP4Certain = true;
 inline constexpr bool kCodeReadahead = true;
 inline constexpr bool kChainWarm = true;
-inline constexpr bool kPoolSenders = false;  // --pool-senders default off: judged live by judge2
-inline constexpr bool kNeverMeter = false;   // --never-meter: meter only, default off
 inline constexpr bool kPrefetchSkipWarmed = true;
 inline constexpr bool kPoolFillKeep = true;
 inline constexpr bool kCacheTargetedUnwind = true;
@@ -106,8 +101,6 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.p4_certain = kP4Certain;
     pc.code_readahead = kCodeReadahead;
     pc.chain_warm = kChainWarm;
-    pc.pool_senders = kPoolSenders;
-    pc.never_meter = kNeverMeter;
     pc.prefetch_skip_warmed = kPrefetchSkipWarmed;
     pc.pool_fill_keep = kPoolFillKeep;
     pc.cache_targeted_unwind = kCacheTargetedUnwind;
@@ -118,9 +111,6 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.sweep_in_wait = kSweepInWait;
     pc.pass_ahead = kPassAhead;
     pc.pool_warm_max_age = kPoolWarmMaxAge;
-    pc.pool_warm_dump = kPoolWarmDump;
-    pc.coalesce_meter = kCoalesceMeter;
-    pc.sweep_meter = kSweepMeter;
 }
 
 //! z6m_node's quiet demotions of a default that cannot run, for a Config filled by apply() and then edited (the runner's flags).
@@ -130,7 +120,7 @@ inline void demote(BlockPipeline::Config& pc, unsigned parallel_folds) noexcept 
     if (!pc.spec_race) pc.spec_race_reexec_max_gas = 0;
     // random and adapt draw their own cap; adapt-ab's fixed arm keeps the race's default.
     if (pc.exec_start_cap != CapMode::kRandom && pc.exec_start_cap != CapMode::kAdapt && pc.spec_race &&
-        !pc.exec_start_cap_us && pc.exec_start_cap_ms == 0 && pc.exec_start_cap_us_choices.empty())
+        !pc.exec_start_cap_us)
         pc.exec_start_cap_us = kExecStartCapUs;
     if (pc.root_writes_only && !pc.witness_defer && pc.emit_witness) pc.root_writes_only = false;
     if (pc.parallel_account_fold && parallel_folds == 0) pc.parallel_account_fold = false;

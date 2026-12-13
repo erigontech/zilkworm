@@ -42,7 +42,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/arm_draw.hpp>
-#include <zilk_core/node/cl_stamps.hpp>  // --engine-pin-first-byte: the server's request pin
+#include <zilk_core/node/cl_stamps.hpp>  // the server's per-request clocks
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/index_trie.hpp>
@@ -96,6 +96,9 @@ class FaultProbe {
     std::chrono::steady_clock::duration spent_{};
 };
 
+//! fa.dev.ep's threshold (us): the store device's mean read await over the block.
+inline constexpr uint32_t kFaEpisodeUs = 1500;
+
 //! --log-detail's fa window (plan 4 item 7, plan 5 idea 0): the cgroup and store-device readings
 //! at execute()'s entry and exit, the worker pools' schedstat at its exit. Nothing with the flag off;
 //! a fallback re-run's nested window is not metered, so the block's figures are the outermost
@@ -106,10 +109,9 @@ struct FaWindow {
     std::vector<int> tids;
     const bool on;
     bool metered{false};
-    uint32_t episode_us{0};
     FaWindow(FaMeter& m_, Outcome::FaultAttrib& fa_, bool on_, const std::string& dir, const std::string& dev_stat,
-             const std::string& store_path, uint32_t episode_us_, std::vector<int> t)
-        : m(m_), fa(fa_), tids(std::move(t)), on(on_), episode_us(episode_us_) {
+             const std::string& store_path, std::vector<int> t)
+        : m(m_), fa(fa_), tids(std::move(t)), on(on_) {
         if (!on) return;
         metered = m.enter();
         if (!metered) return;
@@ -135,7 +137,7 @@ struct FaWindow {
             fa.dev_r_us = d.dev_r_us;
             fa.dev_w_mib = d.dev_w_mib;
             fa.dev_flush = d.dev_flush;
-            fa.dev_ep = d.dev_r_us >= episode_us;
+            fa.dev_ep = d.dev_r_us >= kFaEpisodeUs;
         }
         m.leave();
     }
@@ -389,8 +391,6 @@ struct BlockHeld final : Reapable {
     std::vector<prefetch::PathJob> spec_jobs;
     std::optional<SpecChains> spec_chains;     // the block's sender chains, claimed by the workers
     prefetch::NodeCache node_cache;
-    // --warm-join-meter: the warm items in hand at the join and the fold/root hits on their post-stop fills.
-    std::optional<prefetch::WarmJoinMeter> wjm;
     std::optional<silkworm::ReuseTable> reuse_table;
     // The re-speculation's plan and version map (respec.hpp): its threads read the table, the block and this map, and are
     // joined before any of it is destroyed (SpecPass's destructor). After the table, which it refers to.
@@ -529,10 +529,6 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
       shared_nodes_{cfg_.shared_node_cache_bytes},
       flat_cache_{cfg_.flat_cache_bytes} {
     flat_cache_.set_keep_pool_fills(cfg_.pool_fill_keep);
-    if (cfg_.read_meter && cfg_.log_detail) {
-        // The device inflight meter: its file resolves once here (--read-meter; --log-detail prints it).
-        read_meter_.open_meter(std::string{}, db_.path().string());
-    }
     // Batch mode reads its ancestors out of the window (the headers of blocks
     // the database does not hold exist only there); with the cache off, the
     // first block of the batch would rebuild the set from the database and
@@ -560,7 +556,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             // No reaper: every block frees what it held on the spot.
         }
     }
-    if (cfg_.serial_meter) serial_mark_ns_ = measure_mark_ns();
+    serial_mark_ns_ = measure_mark_ns();
     const bool no_commit = cfg_.catchup_commit_batch == 0;  // per block, plan_block decides
     if (no_commit) db_.set_never_commit(true);  // before anything can run: the database refuses writes from here on
     if (cfg_.keep_witness > 0 && cfg_.emit_witness) {
@@ -667,37 +663,34 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         if (batch_.active()) db_.set_overlay(&batch_);
         overlay_quiet_.store(!batch_.active(), std::memory_order_release);  // a restart begins with a catch-up
     }
-    // The speculative workers. The waker is made first; its touch thread skips while executing_.
-    if (cfg_.prewake != Prewake::Mode::kOff) {
-        prewake_ = std::make_unique<Prewake>(cfg_.prewake, cfg_.engine_cpu, &executing_);
-    }
+    // The speculative workers.
     const unsigned n = std::max({cfg_.prewarm_threads, cfg_.prefetch_threads, 2u});
-    pool_threads_ = std::make_unique<ThreadPool>(n, prewake_.get());
+    pool_threads_ = std::make_unique<ThreadPool>(n);
     if (cfg_.front_overlap) {
         // The front pass's own workers (front_begin): decode, raw-byte hash and
         // senders of one payload while the engine thread goes on. Its size
         // follows the pool's, whose sender pass it takes over -- the same work
         // wants the same width.
-        front_pool_ = std::make_unique<ThreadPool>(n, prewake_.get());
+        front_pool_ = std::make_unique<ThreadPool>(n);
     }
     if (cfg_.read_memo || cfg_.read_memo_random) read_memo_ = std::make_unique<BlockReadMemo>();
     if (const unsigned readers = certain_readers(cfg_); readers != 0) {
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
         // the speculative workers' reads are the other half of the drive's queue depth (see Config::warm_width).
-        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers, prewake_.get());
+        certain_ = std::make_unique<CertainPrefetch>(db_, flat_cache_, readers);
     }
     if (respec_enabled(cfg_)) {
         // The re-speculation's own threads (respec.hpp): the speculative pool runs one batch at a time and its threads are
         // warming trie paths when the serial pass starts.
         const unsigned t = cfg_.respec_threads;
-        respec_pool_ = std::make_unique<ThreadPool>(t, prewake_.get());
+        respec_pool_ = std::make_unique<ThreadPool>(t);
     }
     if ((cfg_.nocap_ahead || cfg_.nocap_ahead_random) && cfg_.nocap_ahead_threads > 0) {
         nocap_ahead_ = std::make_unique<NocapAhead>(cfg_.nocap_ahead_threads, cfg_.engine_cpu);
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
-    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads, prewake_.get());
+    if (cfg_.early_storage_fold && cfg_.early_fold_threads > 0) early_pool_ = std::make_unique<EarlyFoldPool>(cfg_.early_fold_threads);
     if (cfg_.absent_filter != AbsenceFilter::Mode::kOff) {
         absent_ = std::make_shared<AbsenceFilter>(cfg_.absent_filter);
         db_.set_absent_filter(absent_);  // reads probe, commit_block/unwind_to insert
@@ -1059,8 +1052,6 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
     st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
-    st->pool_senders_arm = block_number != 0 && pool_ != nullptr &&
-                            (cfg_.pool_senders || (cfg_.pool_senders_random && pool_senders_arm(block_number)));
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count(),
@@ -1069,7 +1060,7 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     p.st_ = st;
     try {
         p.driver_ = std::thread([this, st] {
-            cpus::restore_startup();  // made by the engine thread: not its pin (--engine-pin-first-byte too)
+            cpus::restore_startup();  // made by the engine thread: not its pin
             front_run_(*st);
         });
     } catch (...) {
@@ -1113,8 +1104,6 @@ FrontPass BlockPipeline::front_stream_begin(size_t n, uint64_t block_number) {
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
     st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
-    st->pool_senders_arm = block_number != 0 && pool_ != nullptr &&
-                            (cfg_.pool_senders || (cfg_.pool_senders_random && pool_senders_arm(block_number)));
     st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1211,42 +1200,12 @@ void FrontPass::help() noexcept {
 
 namespace {
 
-// --pool-senders: transaction i's sender -- the pool's when it held the hash (same bytes, so the same
-// signed transaction and the same sender), recovered here otherwise. Every 64th pool sender is recomputed
-// from the bytes first: one that disagrees, or whose recovery fails, is dropped and the transaction
-// recovers here, so a wrong sender never stands.
+// transaction i's sender, recovered here on the driver's threads.
 void front_sender_(FrontPass::State& st, size_t i) {
-    bool use_pool = i < st.pool_held.size() && st.pool_held[i] != 0;
-    if (use_pool && (i & 63u) == 0 && i < st.raw.size()) {
-        silkworm::Transaction fresh;
-        ByteView v{st.raw[i].data(), st.raw[i].size()};
-        bool same = false;
-        if (silkworm::rlp::decode_transaction(v, fresh, silkworm::rlp::Eip2718Wrapping::kNone)) {
-            if (const auto s = fresh.sender(); s) same = *s == st.pool_snd[i];
-        }
-        if (!same) {
-            st.pool_sender_bad.fetch_add(1, std::memory_order_relaxed);
-            use_pool = false;  // the pool's answer does not stand; recover here, on the same bytes
-        }
-    }
-    if (use_pool) {
-        st.txs[i].set_sender(st.pool_snd[i]);
-    } else {
-        (void)st.txs[i].sender();
-    }
+    (void)st.txs[i].sender();
 }
 
 }  // namespace
-
-void BlockPipeline::front_pool_senders_(FrontPass::State& st) {
-    if (!st.pool_senders_arm || pool_ == nullptr) return;
-    try {
-        st.pool_sender_hits = pool_->senders_for(st.hashes, st.pool_snd, st.pool_held);
-    } catch (...) {
-        st.pool_held.clear();  // recover them all
-        st.pool_sender_hits = 0;
-    }
-}
 
 void BlockPipeline::front_stream_run_(FrontPass::State& st) {
     std::lock_guard gate{front_gate_mu_};
@@ -1271,7 +1230,6 @@ void BlockPipeline::front_stream_run_(FrontPass::State& st) {
     // Phase B, front_run_'s.
     if (!st.failed.load(std::memory_order_acquire)) {
         if (st.certain) st.tx_jobs.resize(n);
-        front_pool_senders_(st);
         std::atomic<size_t> next{0};
         front_pool_->parallel_for(width, [&](unsigned) {
             for (;;) {
@@ -1336,7 +1294,6 @@ void BlockPipeline::front_run_(FrontPass::State& st) {
     // recovery stops taking more of them the moment it sees the flag.
     if (!st.failed.load(std::memory_order_acquire)) {
         if (st.certain) st.tx_jobs.resize(n);
-        front_pool_senders_(st);
         std::atomic<size_t> next{0};
         front_pool_->parallel_for(width, [&](unsigned) {
             for (;;) {
@@ -1433,16 +1390,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
         }
     } certain_stop{certain_.get(), block.header.number, &certain_finished, &out};
-    // --io-width-choices: the block's cap on the prefetch readers and warm threads that take work; the rest idle.
-    const unsigned io_w = io_width_for(cfg_, block.header.number);
-    if (io_w != 0) out.io_w = io_w;
     // --log-detail's fa meter: cgroup and store-device start/end readings and the worker pools' schedstat.
-    FaWindow fa_window{fa_meter_, out.fa, cfg_.log_detail,
+    FaWindow fa_window{fa_meter_, out.fa, true,
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dir : std::string{},
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dev_stat : std::string{},
-                       cfg_.log_detail ? db_.path().string() : std::string{},
-                       cfg_.fa_episode_us,
-                       cfg_.log_detail ? fa_tids() : std::vector<int>{}};
+                       db_.path().string(),
+                       fa_tids()};
     // execute()'s exit after TotalUs: t_exit0 = TotalUs done, t_exit1 = the stats dtors done (EnginePin reads it).
     std::chrono::steady_clock::time_point t_exit0{}, t_exit1{};
     if (reaper_) out.us.reap = reaper_->last_us();
@@ -1454,10 +1407,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // mask back after it. The pin used to stay for the thread's life, on the
     // assumption that it does engine work only; the catch-up thread also applies
     // diffs, and the reader threads that starts inherited the single CPU.
-    // --engine-pin-first-byte: the HTTP server pinned this thread at the request's
-    // first body byte and gives the mask back after the reply, so neither the pin nor
-    // its unpin is serialized before the reply here.
-    const bool server_pin = cl_stamps.pin_on != 0;
     struct EnginePin {
         Outcome& o;
         const std::chrono::steady_clock::time_point& from;
@@ -1472,14 +1421,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
     } engine_pin{out, t_exit1};
     const auto t_pin0 = std::chrono::steady_clock::now();
-    if (!server_pin && cfg_.engine_cpu >= 0 &&
+    if (cfg_.engine_cpu >= 0 &&
         sched_getaffinity(0, sizeof(engine_pin.before), &engine_pin.before) == 0) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(static_cast<size_t>(cfg_.engine_cpu), &set);
         engine_pin.active = sched_setaffinity(0, sizeof(set), &set) == 0;
     }
-    out.us.ent_pin_us = server_pin ? 0 : static_cast<uint32_t>(
+    out.us.ent_pin_us = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t_pin0).count());
 #endif
     engine_tid_.store(this_tid(), std::memory_order_relaxed);
@@ -1528,12 +1477,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // set_role_now moves between stages; the scope restores the caller's role on every exit.
     const dbtrace::RoleScope engine_role{dbtrace::kRoleEngineOther};
     const uint64_t db_t0 = dbtrace::enabled() ? dbtrace::now_ns() : 0;  // the frame's t0 is this entry
-    // --log-detail (§1.7.1): the engine thread's own CPU and the wall, here at execute()'s
-    // start; TotalUs's destructor closes the engine class's off-CPU time from them. The
-    // only consumer is meas-gated, so off the flag these are two clock reads nobody reads:
-    // gated like everything else of the attribution.
-    const uint64_t eng_wall0 = cfg_.log_detail ? steady_wall_ns() : 0;
-    const uint64_t eng_cpu0 = cfg_.log_detail ? thread_cpu_ns() : 0;
+    // The engine thread's own CPU and the wall, here at execute()'s start: TotalUs's destructor
+    // closes the engine class's off-CPU time from them.
+    const uint64_t eng_wall0 = steady_wall_ns();
+    const uint64_t eng_cpu0 = thread_cpu_ns();
     // Set just before the success return: what runs after it is the destructors of
     // everything this block held, and TotalUs times them (Micros::teardown).
     clock::time_point t_leave{};
@@ -1677,26 +1624,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         std::optional<uint64_t> rbytes0;
         const bool& faults_closed;  //!< the success path has written the fault totals already
         clock::time_point& exit0;   //!< stamped as the destructor ends
-        //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
-        bool meas;
         uint64_t eng_wall0, eng_cpu0;
-        //! The device inflight meter's samples at execute()'s start (--read-meter with --log-detail).
-        bool crit_meas;
-        ReadMeter::Meters crit0;
-        ReadMeter& meter;
         ~TotalUs() {
             const auto t1 = clock::now();
             o.us.pipeline = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-            if (crit_meas) {
-                const auto m1 = meter.meters();
-                o.us.crit_meter = true;
-                o.us.crit_samples = static_cast<uint32_t>(std::min<uint64_t>(m1.samples - crit0.samples, UINT32_MAX));
-                for (unsigned k = 0; k < ReadMeter::kBuckets; ++k) {
-                    o.us.crit_inflight[k] = static_cast<uint32_t>(std::min<uint64_t>(m1.inflight[k] - crit0.inflight[k],
-                                                                           UINT32_MAX));
-                }
-            }
             // Only a block that reached its success return has a teardown to report. One
             // that fell back keeps the re-run's (it was assigned into `out`), and the
             // total here covers both runs, as it always has.
@@ -1712,7 +1644,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // The engine class's off-CPU time: this thread's own wall minus its own CPU
             // over all of execute() (its faults are majflt.engine, closed above -- the
             // totals here cover a re-run too, as those do). Off-CPU is clipped.
-            if (meas) {
+            {
                 const uint64_t wall1 = steady_wall_ns(), cpu1 = thread_cpu_ns();
                 const uint64_t wall = wall1 >= eng_wall0 ? wall1 - eng_wall0 : 0;
                 const uint64_t cpu = cpu1 >= eng_cpu0 ? cpu1 - eng_cpu0 : 0;
@@ -1722,9 +1654,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             o.us.probe = faults.spent_us();
             exit0 = clock::now();
         }
-    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail,
-               eng_wall0, eng_cpu0, cfg_.read_meter && cfg_.log_detail,
-               cfg_.read_meter && cfg_.log_detail ? read_meter_.meters() : ReadMeter::Meters{}, read_meter_};
+    } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0,
+               eng_wall0, eng_cpu0};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus
@@ -1794,7 +1725,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
-        backend.set_read_meter(&read_meter_);  // the device inflight meter samples the serial pass's lookups
         backend.set_flat_cache(flat_reader);
         // --read-memo: off on the overlay and in a re-run; no putter of the last block is alive (joined at its hand-over).
         if (read_memo_) {
@@ -1809,7 +1739,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
         // when the exec stretch closes (below, at the read counts).
-        backend.set_detail(cfg_.log_detail);
+        backend.set_detail(true);
 
         auto& empty_blob = held->empty_blob;
         empty_blob = ::zilkworm::DirectState::build_blob_from_accounts({}, {}, {});
@@ -1820,7 +1750,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             return out;
         }
         state.attach_host(backend, recorder_);
-        state.set_probe_meter(cfg_.log_detail);  // the rebase lap's split rides the detail line
+        state.set_probe_meter(true);  // the rebase lap's split rides the detail line
         // --rebase-acct: the block's arm, before its first read; random draws by the number.
         const bool rebase_acct = cfg_.rebase_acct_random ? rebase_acct_arm(block.header.number) : cfg_.rebase_acct;
         if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
@@ -1937,11 +1867,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             block.transactions = front->take_txs();
             out.us.front = static_cast<uint32_t>(std::max<int64_t>(0, front->wall_us()));
             if (cfg_.p4_certain || cfg_.p4_certain_random) out.certain_arm = front->certain();
-            if (cfg_.pool_senders || cfg_.pool_senders_random) {
-                out.pool_senders_arm = front->pool_senders();
-                out.us.pool_sender_hits = static_cast<uint32_t>(front->pool_sender_hits());
-                out.us.pool_sender_bad = front->pool_sender_bad();
-            }
         } else if (block.transactions.size() >= 2) {
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
@@ -1986,7 +1911,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                            held->warm_queue, held->warm_late_queue, held->respec, cap_adapt_,
                                            held->anc_set, plan.on_overlay() ? db_.overlay() : nullptr);
         if (read_memo_ && read_memo_->open()) sp.read_memo = read_memo_.get();
-        if (cfg_.log_detail) {
+        {
             for (const auto& tx : block.transactions) {
                 if (tx.to) sp.stat_bloom.add(*tx.to);
                 if (const auto s = tx.sender()) sp.stat_bloom.add(*s);
@@ -2015,10 +1940,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // cache (sharded; no merge).
         auto& node_cache = held->node_cache;
         node_cache.reserve(16384);
-        if (cfg_.warm_join_meter) held->wjm.emplace();
-        prefetch::WarmJoinMeter* const wjm = held->wjm ? &*held->wjm : nullptr;
-        node_cache.set_join_meter(wjm);
-        sp.wjm = wjm;
         sp.nocap = nocap_ahead_.get();
         // The workers run before the payload has been validated, so only a block
         // that can still be valid is speculated. Its header is judged first, by
@@ -2076,13 +1997,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
             // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
             // pool had stamped (the engine API's marks for this block; null elsewhere).
-            reuse_table->meas = cfg_.log_detail;
-            reuse_table->never_meter = cfg_.log_detail && cfg_.never_meter;
-            if (reuse_table->never_meter) reuse_table->enable_never_meter();
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
-            if (cfg_.log_detail) reuse_table->enable_race_meter();
-            if (race_cover_on() && cfg_.log_detail) {
+            reuse_table->enable_race_meter();
+            if (race_cover_on()) {
                 // Z6M_RACE_COVER: the serial backend's mdbx answers, by transaction. Behind --log-detail too
                 // (a measurement mode), never an inherited env on a timed live node.
                 reuse_table->cover.keys.resize(block.transactions.size() + 2);
@@ -2094,7 +2012,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (speculate) {
             // The pass: the block's sender chains, the workers set on the pool by the launcher thread, and
             // the barrier wait -- released when every worker has run, or at the cap (the race).
-            sp.launch(*spec_lim, t_pre, io_w);
+            sp.launch(*spec_lim, t_pre);
             if (sp.stream_ring) {  // --warm-stream: the pass's own runs feed the ring
                 backend.set_key_tap(&*sp.stream_ring);
                 sp.stream_tapped = &backend;
@@ -2106,7 +2024,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const uint64_t mf_run = faults.sample();
         const auto t_run = clock::now();
         // --log-detail: the serial pass starts here; the re-exec rows' arrival times count from it.
-        if (cfg_.log_detail && reuse_table) reuse_table->arr_t0_ns = t_run.time_since_epoch().count();
+        if (reuse_table) reuse_table->arr_t0_ns = t_run.time_since_epoch().count();
         dbtrace::mark(dbtrace::kMarkSerial);
         dbtrace::set_role_now(dbtrace::kRoleEngineSerial);
         {
@@ -2133,7 +2051,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         if (reuse_table) {
             chain.set_reuse(&*reuse_table);
-            reuse_table->serial_meter = cfg_.serial_meter;
             reuse_table->ser.probe = &serial_backend_reads;
             reuse_table->ser.probe_ctx = &backend;
         }
@@ -2232,7 +2149,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.xt_pre_us = us_between(t_run, t_ins0);
         out.us.xt_insert_us = us_between(t_ins0, t_ins1);
         out.us.xt_respec_us = us_between(t_ins1, t_stop1);
-        if (race_cover_on() && cfg_.log_detail && reuse_table && !reuse_table->cover.keys.empty()) {
+        if (race_cover_on() && reuse_table && !reuse_table->cover.keys.empty()) {
             // Z6M_RACE_COVER, off the clock and after the pass: each transaction whose real run read at least
             // 100 cold keys runs again as a placeholder scout on the block's pre-state, and the keys it touches
             // are compared with the keys the real run read. The rows are (tx, real, found, touched).
@@ -2295,7 +2212,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.reuse_used = true;
             // The re-speculation's class is complete here: its threads were joined above
             // (§1.7.1). Nothing copied with --log-detail off.
-            if (cfg_.log_detail) {
+            {
                 out.attrib.respec_mf =
                     static_cast<uint32_t>(std::min<uint64_t>(sp.k_respec.mf.load(std::memory_order_relaxed), UINT32_MAX));
                 out.attrib.respec_off_us = static_cast<uint32_t>(
@@ -2334,15 +2251,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pa = Outcome::PassAhead{a.walks.load(r), a.ran.load(r), a.kept.load(r), a.gas.load(r), a.late.load(r),
                                             a.behind.load(r), a.held, a.failed, a.busy_us.load(r)};
             }
-            if (reuse_table->wn_armed) {
-                const auto& nw = reuse_table->never_walk;
-                constexpr auto r = std::memory_order_relaxed;
-                out.wn = Outcome::WalkerNever{nw.ran.load(r), nw.held, nw.failed, nw.late.load(r), nw.redo.load(r),
-                                              nw.busy_us.load(r), nw.gas.load(r)};
-            }
             // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
             // block's race waits. Nothing read at the waits with the flag off.
-            if (cfg_.log_detail) {
+            {
                 out.race_tx.n = reuse_table->race_tx.n;
                 out.race_tx.stamped = reuse_table->race_tx.stamped;
                 out.race_tx.wall_us =
@@ -2371,7 +2282,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pub_us.resize(reuse_table->size());
                 for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
                 out.reexec_tx = rs.rx_tx;
-                out.never_meter = reuse_table->never_meter;
                 out.race_rows = rs.race_rows;
                 out.raced_rows = rs.raced_rows;
             }
@@ -2405,7 +2315,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 if (i) out.reuse_top_conflicts += ' ';
                 out.reuse_top_conflicts += top[i].second + "x" + std::to_string(top[i].first);
             }
-            if (respec != nullptr && cfg_.log_detail) out.chain_plan = chain_plan_of(*respec, rs);
+            if (respec != nullptr) out.chain_plan = chain_plan_of(*respec, rs);
             if (respec != nullptr) {
                 auto& r = out.us.respec;
                 auto us = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
@@ -2426,18 +2336,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.heavy = respec->heavy();
                 r.stop_us = us(static_cast<uint64_t>(stop_ns));
                 r.map_us = us(respec->map_ns());
-                r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --respec-plan-begin-early
+                r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --sweep-in-wait
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
-                // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures
-                // they change: the grace waits against `stolen`, the late sweep's predictions against `predicted`.
-                r.grace_n = rs.r2_grace_n;
-                r.grace_claimed = rs.r2_grace_claimed;
-                r.grace_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->r2_grace_waited_us, UINT32_MAX));
-                r.late_txs = respec->late_txs();
+                r.late_txs = respec->late_txs();                r.late_txs = respec->late_txs();
                 r.late_queued = respec->late_queued();
                 r.late_us = us(respec->late_sweep_ns());
-                if (respec->sweep_meter()) {  // --sweep-meter: the plan sweep's split, 1 marks it metered
+                {  // the plan sweep's split, 1 marks it metered (us.parts respec_sw_*)
                     r.sw = 1;
                     r.sw_pred_us = us(respec->sw_pred_ns());
                     r.sw_add_us = us(respec->sw_add_ns());
@@ -2475,7 +2380,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // on the pool's data, and misclassifying every transaction would say more
             // than it knows. Without a ReuseTable there are no run figures at all, so the
             // object is left unset rather than published with zeros nothing measured.
-            if (pool_warmed == nullptr || pool_warmed->size() != tx_count || !cfg_.log_detail || !reuse_table) return;
+            if (pool_warmed == nullptr || pool_warmed->size() != tx_count || !reuse_table) return;
             auto& ps = out.poolsplit;
             ps = Outcome::PoolSplit{};
             ps.valid = true;
@@ -2587,7 +2492,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             again.reexec_tx = out.reexec_tx;
-            again.never_meter = out.never_meter;
             again.race_rows = out.race_rows;
             again.raced_rows = out.raced_rows;
             again.chain_plan = out.chain_plan;
@@ -2746,7 +2650,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         sp.join_launcher(root_writes_only);  // rwo: late_work warms the read-only paths the cut left, before its check
         // The workers' classes are complete here: the launcher has joined them (§1.7.1).
         // Relaxed loads of sums of relaxed adds; nothing copied with --log-detail off.
-        if (cfg_.log_detail) {
+        {
             auto us32 = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
             out.attrib.spec_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_spec.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.spec_off_us = us32(sp.k_spec.off_ns.load(std::memory_order_relaxed));
@@ -2799,14 +2703,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             std::chrono::nanoseconds busy{};
             std::chrono::nanoseconds straggler{};
             uint64_t max_tx_gas = 0;
-            uint64_t overcap_txs = 0;
             clock::time_point last{};
             for (const SpecSlot& sl : sp.spec_slots) {
                 busy += sl.busy;
                 if (sl.busy > straggler) straggler = sl.busy;
                 if (sl.txs > 0 && sl.end > last) last = sl.end;
                 if (sl.max_tx_gas > max_tx_gas) max_tx_gas = sl.max_tx_gas;
-                overcap_txs += sl.overcap_txs;
             }
             auto saturate = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
             auto ms = [&](std::chrono::nanoseconds d) {  // rounded to the nearest millisecond
@@ -2822,8 +2724,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.spec_left_out_unclaimed = saturate(spec_chains->unclaimed_chains());
             u.spec_max_chain_txs = saturate(spec_chains->max_chain_txs());
             u.spec_max_chain_gas = saturate(spec_chains->max_chain_gas());
-            u.overcap_chains = saturate(spec_chains->admitted_over_cap_chains());
-            u.overcap_txs_run = saturate(overcap_txs);
             u.chain_warm_txs = saturate(sp.chain_warm_runs.load(std::memory_order_relaxed));
             u.chain_warm_reads = saturate(sp.chain_warm_reads.load(std::memory_order_relaxed));
             u.chain_warm_us = saturate(sp.chain_warm_ns.load(std::memory_order_relaxed) / 1000);
@@ -2948,10 +2848,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (!raw.empty()) {
                 std::atomic<size_t> next{0}, positions{0};
                 std::atomic<uint32_t> skipped{0};
-                unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
-                if (io_w != 0) nt = std::min(nt, io_w);  // --io-width-choices: the rest idle for this block
-                if (cfg_.test_hooks && cfg_.test_hooks->prefetch_width_probe_for_test)
-                    cfg_.test_hooks->prefetch_width_probe_for_test(nt);
+                const unsigned nt = std::min<unsigned>(pool_threads_->size(), cfg_.prefetch_threads);
                 pool_threads_->parallel_for(nt, [&](unsigned) {
                     const dbtrace::RoleScope prefetch_role{dbtrace::kRolePrefetch};
                     // The prefetch reads this block's state: on the overlay when
@@ -3057,11 +2954,11 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (fold_threads > 0) {
             folds_cfg = make_parallel_folds(*pool_threads_, db_, node_cache, recorder_, fold_threads,
                                             fold_cache_hits, fold_cache_misses, plan.on_overlay(),
-                                            cfg_.log_detail ? &k_fold : nullptr,
-                                            cfg_.log_detail ? &sp.hist : nullptr);
+                                            &k_fold,
+                                            &sp.hist);
             folds_cfg.account_fold = acct_fold_on;
-            folds_cfg.acct_meter = cfg_.log_detail;
-            folds_cfg.stor_meter = cfg_.log_detail;
+            folds_cfg.acct_meter = true;
+            folds_cfg.stor_meter = true;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
             folds_cfg.account_fold_deletes = cfg_.acct_fold_deletes;
             folds_cfg.account_wrong_root = cfg_.test_hooks != nullptr && cfg_.test_hooks->account_fold_wrong_root;
@@ -3113,8 +3010,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         auto& rc = held->rc.emplace(state);
         rc.set_node_sink(&sink_);
-        rc.set_acct_meter(cfg_.log_detail);
-        rc.set_stor_meter(cfg_.log_detail);
+        rc.set_acct_meter(true);
+        rc.set_stor_meter(true);
         if (fold_threads > 0) rc.set_parallel_folds(&folds_cfg);
         // collect_write_set reads the change journal and must run after the
         // check, which is what computes the storage roots (§8.3).
@@ -3350,29 +3247,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.root_us.check = us_between(t_check_in, t_check_out);
         out.us.root_us.post = us_between(t_check_out, t_root_end);
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
-        // --warm-join-meter: the fold and root check have made every read they will; what of the items
-        // past the join's stop did they hit? Only the blocks the smoke counts.
-        if (wjm != nullptr && out.us.pf_join >= 300) {
-            const auto m = wjm->snapshot();
-            auto& u = out.us;
-            u.wjm_n = m.n;
-            u.wjm_us = m.us;
-            u.wjm_free_us = m.free_us;
-            u.wjm_free_n = m.free_n;
-            u.wjm_wall_us = m.wall_us;
-            u.wjm_wall_free_us = m.wall_free_us;
-            u.wjm_tail_us = m.tail_us;
-            for (size_t k = 0; k < m.top.size(); ++k) {
-                u.wjm_k[k] = m.top[k].kind;
-                u.wjm_g[k] = m.top[k].gas;
-                u.wjm_u[k] = m.top[k].us;
-                u.wjm_c[k] = m.top[k].uses;
-                u.wjm_s[k] = m.top[k].used;
-            }
-        }
         // The fold's class and the block's cold-read histogram, complete with the check
         // (its tasks all joined inside it, §1.7.1/§1.7.3). Nothing copied with the flag off.
-        if (cfg_.log_detail) {
+        {
             out.attrib.fold_mf =
                 static_cast<uint32_t>(std::min<uint64_t>(k_fold.mf.load(std::memory_order_relaxed), UINT32_MAX));
             out.attrib.fold_off_us = static_cast<uint32_t>(
@@ -3605,8 +3482,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.wit_tail_us = at.tail_us;
         }
         const auto t_tail = clock::now();
-        // The same way: sync() joined the last commit, so this is the report of the block it landed.
-        if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();
         // And its phases, which is how the witness write that follows the commit's own figures --
         // the time the figures stop short of -- reaches the line at all.
         read_commit_phases(out.us);
@@ -3639,7 +3514,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_wipes = fs.wipes;
             out.flat_clears = fs.clears;
             out.flat_targeted = fs.targeted;
-            if (cfg_.log_detail) {
+            {
                 // Pool rounds run between blocks: the interval since the previous line is theirs and the next block's.
                 using FC = FlatCache;
                 out.poolfill.valid = true;
@@ -3720,7 +3595,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // --root-writes-only's after-reply work, on whichever thread commits the block, before the deferred witness: the
         // full fold (for the witness's node notes; a root disagreement is logged and counted on the next line), then the
         // write set, undo journal and body RLP. `h` is the block's state, node cache and sink; the caller keeps it alive.
-        auto late_work = [this, plan, io_w](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
+        auto late_work = [this, plan](BlockHeld& h, Block& blk, evmc_revision rev2, Bytes bal_row) -> BlockWriteSet {
             const dbtrace::RoleScope late_role{dbtrace::kRoleLateWork};
             // --warm-reads late: the read-only keys' paths, 32 wide on the pool, before the check below reads them; now: the
             // ones the join's stop left (the prefetch warms written keys only). No other thread uses the pool here: the
@@ -3733,9 +3608,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 if (h.spec_pass && (h.spec_pass->late_class || late_left) && h.warm_late_queue) {
                     const auto t_late0 = std::chrono::steady_clock::now();
                     std::atomic<uint32_t> warmed{0};
-                    // --io-width-choices: the block's cap, as for the warming before the reply.
-                    unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
-                    if (io_w != 0) nt = std::min(nt, io_w);
+                    const unsigned nt = std::min<unsigned>(pool_threads_->size(), kWarmLateWidth);
                     pool_threads_->parallel_for(nt, [this, plan, &h, &warmed](unsigned) {
                         const dbtrace::RoleScope warm_role{dbtrace::kRoleWarmQueue};
                         auto rt = plan.on_overlay() ? db_.begin_read_overlay() : db_.begin_read();
@@ -3954,7 +3827,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             publish_witness_settle(settled);
             read_commit_phases(out.us);  // this block's own (they landed with its commit)
-            if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();  // this block's: it has landed
         }
 
         out.status = Outcome::Status::kValid;

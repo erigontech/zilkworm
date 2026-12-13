@@ -1023,7 +1023,6 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         {"gas_out", &r.gas_out}, {"gas_in", &r.gas_in},     {"heavy", &r.heavy},        {"stop_us", &r.stop_us},
         {"map_us", &r.map_us}, {"begin_us", &r.begin_us}, {"wait_us", &r.wait_us},
         {"check_us", &r.check_us},
-        {"grace_n", &r.grace_n}, {"grace_claimed", &r.grace_claimed}, {"grace_us", &r.grace_us},
         {"late_txs", &r.late_txs}, {"late_queued", &r.late_queued}, {"late_us", &r.late_us},
     };
     SECTION("an empty outcome: every member there, all zero") {
@@ -1285,13 +1284,11 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(pc.precompile_cache);
     CHECK(pc.sweep_in_wait);
     CHECK(pc.pass_ahead);
-    CHECK(pc.sweep_meter);
     CHECK(node_defaults::kMdbxLifo);
     CHECK(node_defaults::kMdbxSyncEvery == 8);
     CHECK(node_defaults::kNodeCacheMb == 2048);
     CHECK(node_defaults::kFlatCacheMb == 2048);
     CHECK(node_defaults::kVerifyStubReads);
-    CHECK(pc.coalesce_meter);  // folded at the record's value (fold phase P1)
     CHECK(pc.pool_warm_dump == 10);
     CHECK(pc.pool_warm_max_age == 16);
     CHECK(pc.spec_scout_miss_budget == 0);
@@ -1363,15 +1360,6 @@ TEST_CASE("node_defaults::demote fills the race's cap only where no cap is set",
         pc.exec_start_cap_us = 750;
         node_defaults::demote(pc, 8);
         CHECK(pc.exec_start_cap_us == 750u);
-    }
-    SECTION("an ms cap or choices: no us cap") {
-        pc.exec_start_cap_ms = 3;
-        node_defaults::demote(pc, 8);
-        CHECK_FALSE(pc.exec_start_cap_us.has_value());
-        pc.exec_start_cap_ms = 0;
-        pc.exec_start_cap_us_choices = {250, 500};
-        node_defaults::demote(pc, 8);
-        CHECK_FALSE(pc.exec_start_cap_us.has_value());
     }
 }
 

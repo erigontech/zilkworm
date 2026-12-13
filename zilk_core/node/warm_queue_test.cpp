@@ -2169,9 +2169,8 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
                                           "reset",          "state",              "spec_setup",         "launch",
                                           "spec_wait",      "spec_chains",        "spec_busy_ms",
                                           "spec_last_ms",   "spec_left_out",      "spec_left_out_over_cap", "spec_left_out_unclaimed",
-                                          "overcap_chains", "overcap_txs_run",
                                           "chain_warm_txs", "chain_warm_reads",   "chain_warm_us",
-                                          "pool_sender_hits", "pool_sender_bad",   "spec_t50_us",    "spec_t90_us",
+                                          "spec_t50_us",    "spec_t90_us",
                                           "spec_max_chain_txs", "spec_max_chain_gas", "spec_max_tx_gas",
                                           "spec_straggler_ms",  "spec_last_index",    "spec_exec_missing",
                                           "spec_await1_us", "spec_race_run_n",    "spec_race_run_us",
@@ -2223,8 +2222,6 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     CHECK(p["warm_threads"].get<uint64_t>() >= 1);
     CHECK(p["warm_mean"].get<uint64_t>() <= p["warm_max"].get<uint64_t>());
     CHECK(p["warm_tail"].get<uint64_t>() <= p["warm_span"].get<uint64_t>());
-    // --warm-join-meter off (the rig's default): no wjm object; the line is the flag's parent's.
-    CHECK_FALSE(j.contains("wjm"));
     // The pass (spec_chains.hpp): how many chains the block had (four
     // senders), none left out, and how it went (in milliseconds, as the two names say): the last transaction ended before the
     // serial pass was released, and the workers were busy for no longer than all four of them for as long as that took.
@@ -2234,72 +2231,6 @@ TEST_CASE("The VALID line carries the warming's figures after the older parts, a
     CHECK(p["spec_left_out_unclaimed"] == 0);
     CHECK(p["spec_last_ms"].get<uint64_t>() <= (p["spec_wait"].get<uint64_t>() + 500) / 1000);
     CHECK(p["spec_busy_ms"].get<uint64_t>() <= 4 * (p["spec_last_ms"].get<uint64_t>() + 1) + 1);
-}
-
-TEST_CASE("BlockPipeline: --warm-join-meter's wjm object on a slow join, only with the flag and past the 0.3 ms gate",
-          "[node][warm][pipeline]") {
-    // One warm call takes 20 ms: the join's stop lands inside it, so pf_join clears the meter's 0.3 ms gate and
-    // the item in hand is the slow one.
-    Rig rig{"wjm", 4, 0, 2, -1, false, 4, true, false, [](BlockPipeline::Config& pc) { pc.warm_join_meter = true; }};
-    std::atomic<unsigned> calls{0};
-    rig.hooks.warm_probe_for_test = [&calls](const PathJob&) {
-        if (calls.fetch_add(1) == 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    };
-    EngineApi api{*rig.pipe, *rig.db, rig.chain};
-    std::vector<Signer> signers;
-    for (uint64_t i = 1; i <= 4; ++i) signers.emplace_back(i);
-    std::vector<silkworm::Withdrawal> fund;
-    for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
-    std::vector<uint64_t> nonces(signers.size(), 0);
-    auto send = [&](std::vector<silkworm::Withdrawal> w, std::vector<silkworm::Transaction> txs) {
-        const auto parent = rig.header(rig.pipe->head().number);
-        const auto probe = rig.run(make_tx_block(parent, w, txs, evmc::bytes32{}));
-        REQUIRE(probe.validation_error == "state root mismatch");
-        const auto block = make_tx_block(parent, w, txs, probe.state_root);
-        const nlohmann::json request{{"jsonrpc", "2.0"}, {"id", 1}, {"method", "engine_newPayloadV2"},
-                                     {"params", nlohmann::json::array({payload_of(block)})}};
-        CoutCapture cap;
-        const std::string answer = api.handle(request.dump());
-        const std::string printed = cap.text.str();
-        CHECK(nlohmann::json::parse(answer)["result"]["status"] == "VALID");
-        return printed;
-    };
-    send(fund, {});
-    std::vector<silkworm::Transaction> txs;
-    for (uint64_t k = 0; k < 8; ++k) {
-        const size_t s = k % signers.size();
-        txs.push_back(transfer(signers[s], nonces[s]++, addr(900 + k), 1 + k));
-    }
-    const std::string printed = send({}, txs);
-    std::string line;
-    std::istringstream in{printed};
-    for (std::string l; std::getline(in, l);) {
-        if (l.find("\"newPayload\":\"VALID\"") != std::string::npos) line = l.substr(l.find('{'));
-    }
-    REQUIRE_FALSE(line.empty());
-    const auto j = nlohmann::ordered_json::parse(line);
-    const auto top = keys_of(j);
-    CHECK(top[top.size() - 3] == "us");  // the wjm object sits before "us", which ends the line
-    CHECK(top[top.size() - 2] == "majflt");
-    CHECK(top.back() == "io");
-    const uint64_t pf_join = j["us"]["parts"]["pf_join"].get<uint64_t>();
-    if (pf_join < 300) {
-        CHECK_FALSE(j.contains("wjm"));  // the gate: under 0.3 ms nothing is reported
-    } else {
-        REQUIRE(j.contains("wjm"));
-        const auto& w = j["wjm"];
-        const uint64_t n = w["n"].get<uint64_t>();
-        const uint64_t free_n = w["free_n"].get<uint64_t>();
-        CHECK(n >= 1);  // the 20 ms path is in hand at the stop
-        CHECK(free_n <= n);
-        CHECK(w["wall_us"].get<uint64_t>() <= w["us"].get<uint64_t>());
-        CHECK(w["wall_free_us"].get<uint64_t>() <= w["wall_us"].get<uint64_t>());
-        CHECK(w["tail_us"].get<uint64_t>() <= w["wall_us"].get<uint64_t>());
-        CHECK(w["wall_us"].get<uint64_t>() >= 10'000);  // the slow path's 20 ms, minus where the stop fell
-        const uint64_t k0 = w["k0"].get<uint64_t>();
-        CHECK((k0 == 1 || k0 == 2 || k0 == 3));
-        CHECK(w["s0"].get<uint64_t>() == (w["c0"].get<uint64_t>() != 0 ? 1 : 0));
-    }
 }
 
 TEST_CASE("BlockPipeline: a worker with many slow paths does not set how long the join waits", "[node][warm][pipeline]") {
