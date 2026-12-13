@@ -2102,10 +2102,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // The pass: the block's sender chains, the workers set on the pool by the launcher thread, and
             // the barrier wait -- released when every worker has run, or at the cap (the race).
             sp.launch(*spec_lim, t_pre);
-            if (sp.stream_ring) {  // --warm-stream: the pass's own runs feed the ring
-                backend.set_key_tap(&*sp.stream_ring);
-                sp.stream_tapped = &backend;
-            }
         }
         // The speculative read set's trie paths are prefetched while the real
         // execution runs; the fold's own prefetch below then only has the
@@ -2784,16 +2780,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         note_poolsplit();  // the workers are joined: the split by the pool's warmed marks (§1.7.5)
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
-        if ((cfg_.warm_stream || cfg_.warm_stream_random) && sp.t_launch1 != clock::time_point{}) {
-            const auto u32 = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
-            out.ws = BlockPipeline::Outcome::WarmStream{
-                .arm = cfg_.warm_stream || warm_stream_arm(block.header.number),
-                .pub = sp.ws_pub.load(std::memory_order_relaxed),
-                .fl = sp.ws_fl.load(std::memory_order_relaxed),
-                .cap = sp.ws_cap.load(std::memory_order_relaxed),
-                .ring = sp.ws_ring.load(std::memory_order_relaxed),
-                .drop = u32(sp.stream_ring ? sp.stream_ring->dropped() : 0)};
-        }
         {
             // The speculative warming's figures. Each thread wrote its own slot and has been joined.
             const auto sm = prefetch::summarize(sp.warm_slots, sp.t_launch0);

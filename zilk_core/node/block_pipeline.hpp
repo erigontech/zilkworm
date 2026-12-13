@@ -566,10 +566,6 @@ class BlockPipeline {
         //! Random: per block, VALID line warm_yield, meters us.parts warm_yield_us/_jobs/_bypass. Needs shared warming
         //! (a speculated block) and the prefetch.
         bool warm_yield{false}, warm_yield_random{false};
-        //! --warm-stream: a worker publishes its run's new keys' paths every 32 keys inside the run (<= 4096 a run), to the
-        //! written class (the journal fills at the tx's end), and at a race cancel; the pass's own runs feed an SPSC ring that a stream thread offers to the read-only queue
-        //! (--warm-reads now only). Cache-only. Random: per block. VALID line `ws`.
-        bool warm_stream{false}, warm_stream_random{false};
         //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):
         //! both before the reply, as one queue did. late: the read-only queue waits and is drained after the reply, before
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,

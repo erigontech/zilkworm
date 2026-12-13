@@ -298,7 +298,6 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
     // questions, and a probe that noted what it loaded would leave those
     // accounts in the witness and the BAL (see ProbeJournal).
     direct_.clear_probe_journal();
-    assert(reuse_ == nullptr || !reuse_->own_run);  // --warm-stream: the ring never sees a peek (no own run checks)
     // reuse_ may be null (the check is public, and the guest-side callers of old ran it without one):
     // no table, no per-field reads to gate the comparison on.
     const AccountCheck check{cap, txn, reuse_ != nullptr && reuse_->per_field};
@@ -522,9 +521,7 @@ bool ExecutionProcessor::race_serial(const Transaction& txn, Receipt& receipt, s
     };
     const uint64_t gas0 = cumulative_gas_used_;
     if (reuse_->round_three()) capture_ = &real.emplace();
-    reuse_->own_run = true;
     const bool won = execute_transaction_watched(txn, receipt, reuse_->mark(tx_index), ReuseTable::kMarkPublished);
-    reuse_->own_run = false;
     if (won) {
         const uint64_t spent = us();
         const bool cancelled = reuse_->serial_won(tx_index, spent);
@@ -782,7 +779,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             }
             time_evm_ = rx || nc_evm;
             evm_ns_ = 0;
-            if (reuse_ != nullptr) reuse_->own_run = true;
             const ReuseTable::NocapScope nocap_scope{rx ? nullptr : reuse_, tx_index};
             // --pass-ahead: the walker may have put a capture of this tx in the map that the pass did not hold to
             if (reuse_ != nullptr && (reuse_->round_three() || reuse_->ahead_on() ||
@@ -799,7 +795,6 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             } else {
                 execute_transaction(txn, *receipt_it);
             }
-            if (reuse_ != nullptr) reuse_->own_run = false;
             time_evm_ = false;
             if (nc_meter) {
                 auto& r = *nc;

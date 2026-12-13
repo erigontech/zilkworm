@@ -351,6 +351,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--nocap-ahead-adapt", "on,off,random", nullptr,
      "which transactions are walked is not learned: any whose gas limit is over the floor, the 4 heaviest "
      "from the pass's start (12-13: OFF, total +0.02 [-0.32,+0.35])"},
+    {"--warm-stream", "on,off,random", nullptr,
+     "a run's paths are published at its end, as one queue always did; the in-run feed measured +0.13 [-0.33,+0.57] "
+     "on node A and failed its node B smoke"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -737,12 +740,6 @@ void usage() {
         "                         off; needs the shared warming and --prefetch-threads > 1). random:\n"
         "                         per block (a hash of its number). VALID line: warm_yield 0/1,\n"
         "                         us.parts warm_yield_us/_jobs/_bypass\n"
-        "  --warm-stream <on|off|random>\n"
-        "                         a worker publishes its run's new keys' paths every 32 keys inside\n"
-        "                         the run (<= 4096 a run) and when a race cancels it; with --warm-reads\n"
-        "                         now the pass's own runs feed a ring a stream thread publishes to\n"
-        "                         the read-only queue. Cache-only. Default off; random per block.\n"
-        "                         VALID line ws {arm, pub, fl, cap, ring, drop}\n"
         "  --warm-reads <now|late|random>\n"
         "                         the speculative warming splits its paths by class: a key the\n"
         "                         block writes (by any transaction) warms before the reply, a\n"
@@ -1259,7 +1256,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool fold_parts = node_defaults::kFoldParts, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     bool fold_warm = node_defaults::kFoldWarm, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
     bool warm_yield = false, warm_yield_random = false;                          // --warm-yield
-    bool warm_stream = false, warm_stream_random = false;                         // --warm-stream
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
     bool flat_cache_mb_given = false;
@@ -1485,12 +1481,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--warm-yield: on, off or random\n"); return 2; }
             warm_yield = *k == Knob::On;
             warm_yield_random = *k == Knob::Random;
-        }
-        else if (a == "--warm-stream") {
-            const auto k = parse_knob(next("--warm-stream"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--warm-stream: on, off or random\n"); return 2; }
-            warm_stream = *k == Knob::On;
-            warm_stream_random = *k == Knob::Random;
         }
         else if (a == "--warm-reads") {
             const std::string v = next("--warm-reads");
@@ -2119,9 +2109,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if ((warm_yield || warm_yield_random) && prefetch_threads <= 1) {
         warn("--warm-yield has no effect with the prefetch off (--prefetch-threads <= 1)");
     }
-    if ((warm_stream || warm_stream_random) && prewarm_threads <= 1) {
-        warn("--warm-stream has no effect without a speculative pass (--prewarm-threads above 1)");
-    }
     if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
         warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
     }
@@ -2539,8 +2526,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fold_warm_random = fold_warm_random;
     pc.warm_yield = warm_yield;
     pc.warm_yield_random = warm_yield_random;
-    pc.warm_stream = warm_stream;
-    pc.warm_stream_random = warm_stream_random;
     pc.catchup_commit_batch = catchup_commit_batch;
     // The auto shape is the node's own choice: the bare line's default, an
     // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
@@ -2615,7 +2600,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);
-        pr("warm_stream", pc.warm_stream + 2 * pc.warm_stream_random);
         pr("warm_width", pc.warm_width);
         pr("warm_refill", pc.warm_refill);
         pr("warm_refill_threads", pc.warm_refill_threads);

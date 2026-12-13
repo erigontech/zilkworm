@@ -51,8 +51,7 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
     X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
     X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
-    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull) \
-    X(kWarmStreamSalt, 0x3e9a6b2d58c1f749ull)
+    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
 Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
 #undef Z6M_ARM_SALT_DEF
@@ -134,10 +133,6 @@ inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(
 //! --sweep-in-wait random: the block's arm (1 = the plan's sweep prepares the published captures in the barrier's wait).
 inline bool sweep_in_wait_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSweepInWaitSalt) & 1) != 0;
-}
-//! --warm-stream random: the block's arm (1 = paths published inside a run).
-inline bool warm_stream_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kWarmStreamSalt) & 1) != 0;
 }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {
