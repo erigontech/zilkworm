@@ -43,7 +43,6 @@
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
-#include <zilk_core/node/read_meter.hpp>  // the device inflight meter
 #include <zilk_core/node/prewake.hpp>     // --prewake
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
@@ -266,11 +265,6 @@ class BlockPipeline {
         //! is being made. The wait spends `respec_wait_budget_us`. A claim saves the pass its execution of the
         //! transaction; an expired grace costs its time and changes nothing.
         uint32_t respec_claim_grace_us{0};
-        //! --never-meter: step 0 of the predicted-no-job walker. Per never-queued serial re-execution, the VALID
-        //! line's `reexec_tx` row adds the plan's reason it got no job (ReuseTable::NeverWhy), the lead from the
-        //! plan's decision to the loop's arrival, and the run's wall (w, ld, ru). Needs --log-detail; nothing
-        //! reads it, the default path is unchanged.
-        bool never_meter{false};
         //! --respec-late-sweep: with the race the plan's sweep finds only the first captures published by the cap, and
         //! the transactions whose workers are still running get no prediction and no second capture -- the serial pass
         //! executes them (the "missed" of the VALID line). On, the sweep is kept going after the cap, on a thread of the
@@ -622,10 +616,6 @@ class BlockPipeline {
         //! Random: per block, VALID line warm_yield, meters us.parts warm_yield_us/_jobs/_bypass. Needs shared warming
         //! (a speculated block) and the prefetch.
         bool warm_yield{false}, warm_yield_random{false};
-        //! --warm-join-meter: the warm items in hand at the pre-root join (blocks with pf_join >= 0.3 ms), each
-        //! kind/gas/us past the stop, and the fold/root hits on the node-cache fills it made after the stop.
-        //! Step 0 of design/replan-1212.md §2.2. Atomics on the path; VALID line "wjm" object. Needs the full line.
-        bool warm_join_meter{false};
         //! --warm-stream: a worker publishes its run's new keys' paths every 32 keys inside the run (<= 4096 a run), to the
         //! written class (the journal fills at the tx's end), and at a race cancel; the pass's own runs feed an SPSC ring that a stream thread offers to the read-only queue
         //! (--warm-reads now only). Cache-only. Random: per block. VALID line `ws`.
@@ -643,9 +633,6 @@ class BlockPipeline {
         //! per-mechanism figures) are what the analysis reads; docs/host-exec/valid-line.md
         //! lists both shapes member by member.
         bool log_detail{true};
-        //! --read-meter on: sample the store device's inflight reads (1 in 16 engine DB reads) and print
-        //! crit_samples/crit_inflight. Off (the default): no pread; --log-detail alone prints nothing of it.
-        bool read_meter{false};
         //! --fa-episode-us: fa.dev.ep is 1 when the store device's mean read await over the block is
         //! at least this, microseconds (plan 5's episode label).
         uint32_t fa_episode_us{1500};
@@ -1078,7 +1065,6 @@ class BlockPipeline {
   private:
     HostDb& db_;
     Config cfg_;
-    ReadMeter read_meter_;  // the device inflight meter (--read-meter with --log-detail)
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
     std::unique_ptr<WarmRefill> warm_refill_;  //!< --warm-refill; started after the flat dump loaded, stopped first
     std::atomic<bool> overlay_quiet_{true};  //!< no batched catch-up block since the last drained per-block start

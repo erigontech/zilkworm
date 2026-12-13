@@ -227,20 +227,11 @@ void SpecPass::launch_never(silkworm::RespecRun& run) noexcept {
 void SpecPass::worker(unsigned t) {
     const dbtrace::RoleScope role{dbtrace::kRoleSpecWorker};
     // One path warmed, on the calling thread's own snapshot: what every worker and helper does with a path.
-    // --warm-join-meter: the item is begun/ended around each path run; its handle's probe tags the fills.
-    auto warm_on = [this, t](const HostDb::Txn& txn, prefetch::WarmJoinMeter::Kind kind) {
+    auto warm_on = [this](const HostDb::Txn& txn) {
         const BlockPipeline::TestHooks* const th = cfg.test_hooks;
         const HostDb::Txn* const snap = &txn;
-        return [this, snap, th, kind, t](const prefetch::PathJob& j) -> size_t {
+        return [this, snap, th](const prefetch::PathJob& j) -> size_t {
             const dbtrace::RoleScope warm_role{dbtrace::kRoleWarmQueue};
-            const prefetch::WarmJoinMeter::Handle mh =
-                wjm != nullptr ? wjm->begin(t, kind) : prefetch::WarmJoinMeter::Handle{0};
-            struct MEnd {
-                prefetch::WarmJoinMeter* m;
-                prefetch::WarmJoinMeter::Handle h;
-                ~MEnd() { if (m != nullptr) m->end(h); }
-            } m_end{wjm, mh};
-            prefetch::WarmJoinMeter::Rec* const mrec = wjm != nullptr ? wjm->rec(mh) : nullptr;
             const unsigned level = warm_inflight.fetch_add(1, std::memory_order_relaxed) + 1;
             struct InFlight {
                 std::atomic<unsigned>& n;
@@ -250,8 +241,7 @@ void SpecPass::worker(unsigned t) {
                  peak < level && !warm_peak.compare_exchange_weak(peak, level, std::memory_order_relaxed);) {
             }
             if (th && th->warm_probe_for_test) th->warm_probe_for_test(j);
-            return prefetch::warm_path(db, *snap, j.first, j.second, nullptr, &node_cache, shared, nullptr,
-                                        mrec != nullptr ? &mrec->probe : nullptr);
+            return prefetch::warm_path(db, *snap, j.first, j.second, nullptr, &node_cache, shared);
         };
     };
     const BlockPipeline::TestHooks* const th = cfg.test_hooks;  // read once: the probes below are per transaction and per read
@@ -260,8 +250,8 @@ void SpecPass::worker(unsigned t) {
     // A done worker's warming: the written keys' paths, then (now) the read-only ones; late leaves the read-only queue
     // for after the reply.
     auto drain_warm = [&](const HostDb::Txn& txn) {
-        const auto on_wr = warm_on(txn, prefetch::WarmJoinMeter::kDrainWr);
-        const auto on_ro = warm_on(txn, prefetch::WarmJoinMeter::kDrainRo);
+        const auto on_wr = warm_on(txn);
+        const auto on_ro = warm_on(txn);
         auto classed = [th](const auto& on, uint8_t klass) {
             return [on, th, klass](const prefetch::PathJob& j) -> size_t {
                 if (th && th->warm_class_probe_for_test) th->warm_class_probe_for_test(j, klass);
@@ -600,8 +590,7 @@ void SpecPass::worker(unsigned t) {
                     if (meas_tx) slot.reads_ptr = reuse_table->reads(i);
                 }
                 const auto& txn = block.transactions[i];
-                const int64_t trace_t0 = ::silkworm::ser_trace_now();
-                if (capture && (trace_t0 != 0 || race_cover)) be.set_cold_log(&reuse_table->slot(i).cold);
+                if (capture && race_cover) be.set_cold_log(&reuse_table->slot(i).cold);
                 const uint64_t miss0 = scouting ? scout_be->misses() : 0;
                 const uint64_t queued0 = scouting ? scout_be->queued_total() : 0;
                 if (scouting) scout_be->begin_run();
@@ -668,7 +657,6 @@ void SpecPass::worker(unsigned t) {
                         std::min<uint64_t>(ms1.absent_slot >= ms0.absent_slot ? ms1.absent_slot - ms0.absent_slot : 0,
                                            UINT32_MAX));
                 }
-                if (reuse_table && ran) reuse_table->slot(i).stamp(trace_t0);
                 if (reuse_table && (!ran || !reuse_table->publish(i))) {
                     // Cancelled: the rest of the chain hangs on i, and the pass is past it.
                     reuse_table->srace.dropped.fetch_add(1, std::memory_order_relaxed);
@@ -858,16 +846,7 @@ void SpecPass::chain_warm(const HostDb::Txn& txn, unsigned t) {
         if (st.get_balance(sender) < need) st.set_balance(sender, need);
         st.set_nonce(sender, txn_i.nonce);
         silkworm::Receipt r;
-        const prefetch::WarmJoinMeter::Handle mh = wjm != nullptr
-            ? wjm->begin(t, prefetch::WarmJoinMeter::kChainWarm, txn_i.gas_limit)
-            : prefetch::WarmJoinMeter::Handle{0};
-        struct MEnd {  // --warm-join-meter: the transaction in hand, ended on every way out
-            SpecPass* p;
-            prefetch::WarmJoinMeter::Handle h;
-            ~MEnd() { if (p->wjm != nullptr) p->wjm->end(h); }
-        } m_end{this, mh};
         (void)proc.execute_transaction_watched(txn_i, r, &chain_warm_stop, 1);
-        if (wjm != nullptr) wjm->end(mh);
         const auto& rd = be.read_stats();
         chain_warm_reads.fetch_add(rd.accounts + rd.slots + rd.codes, std::memory_order_relaxed);
         chain_warm_ns.fetch_add(static_cast<uint64_t>((clock::now() - t0).count()), std::memory_order_relaxed);
@@ -1000,7 +979,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     shared_warm = spawned > 0;
     warm_slots.resize(W);
     spec_slots.resize(W);
-    if (wjm != nullptr) wjm->size(W);  // before any worker reads its slot
     if (shared_warm) {
         // --io-width-choices: the block's cap lowers each queue's own width (a width of 0 is no limit, so the cap
         // itself is the width then).

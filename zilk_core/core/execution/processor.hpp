@@ -36,7 +36,6 @@ using ::zilkworm::ActiveStateView;
 namespace silkworm {
 
 #ifdef HOST_EXEC
-class SerTrace;
 #endif
 
 #ifdef HOST_EXEC
@@ -172,10 +171,6 @@ class ExecutionProcessor {
     //! not null, names the capture in a shadow mismatch (the first capture is the one that is not named).
     bool use_capture(TxCapture& cap, const Transaction& txn, Receipt& receipt, size_t tx_index, SerialLap& lap,
                      std::string* why, SerialStats::Id charge_as, const char* what);
-    //! --ser-trace: which accounts and slots `diff` changes, for the writer probe.
-    void trace_wrote(const evmone::state::StateDiff& diff) noexcept;
-    //! --ser-trace: every key of `cap` whose current value differs from what it saw, to trace_.
-    void trace_mismatches(const TxCapture& cap, const Transaction& txn) noexcept;
     //! --spec-race-serial: the pass runs transaction i while a worker makes its capture. True: the pass's run finished
     //! first and is applied (the worker is cancelled; `real` holds it under round three). False: the worker published
     //! first, the run is dropped, and `spec` is the capture.
@@ -213,7 +208,6 @@ class ExecutionProcessor {
     AppliedObserver* applied_{nullptr};
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
     bool applied_from_capture_{false};  //!< the diff being applied is a capture's, not an execution's (AppliedObserver)
-    SerTrace* trace_{nullptr};  //!< --ser-trace: the block's, during the tx loop
     bool time_evm_{false};      //!< the next execute_transaction times transition() into evm_ns_
     uint64_t evm_ns_{0};
     DeferredJobs* deferred_{nullptr};

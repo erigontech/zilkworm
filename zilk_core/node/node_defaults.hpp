@@ -63,7 +63,6 @@ inline constexpr bool kP4Certain = true;
 inline constexpr bool kCodeReadahead = true;
 inline constexpr bool kChainWarm = true;
 inline constexpr bool kPoolSenders = false;  // --pool-senders default off: judged live by judge2
-inline constexpr bool kNeverMeter = false;   // --never-meter: meter only, default off
 inline constexpr bool kPrefetchSkipWarmed = true;
 inline constexpr bool kPoolFillKeep = true;
 inline constexpr bool kCacheTargetedUnwind = true;
@@ -107,7 +106,6 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.code_readahead = kCodeReadahead;
     pc.chain_warm = kChainWarm;
     pc.pool_senders = kPoolSenders;
-    pc.never_meter = kNeverMeter;
     pc.prefetch_skip_warmed = kPrefetchSkipWarmed;
     pc.pool_fill_keep = kPoolFillKeep;
     pc.cache_targeted_unwind = kCacheTargetedUnwind;

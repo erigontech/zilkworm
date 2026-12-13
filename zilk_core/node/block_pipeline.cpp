@@ -389,8 +389,6 @@ struct BlockHeld final : Reapable {
     std::vector<prefetch::PathJob> spec_jobs;
     std::optional<SpecChains> spec_chains;     // the block's sender chains, claimed by the workers
     prefetch::NodeCache node_cache;
-    // --warm-join-meter: the warm items in hand at the join and the fold/root hits on their post-stop fills.
-    std::optional<prefetch::WarmJoinMeter> wjm;
     std::optional<silkworm::ReuseTable> reuse_table;
     // The re-speculation's plan and version map (respec.hpp): its threads read the table, the block and this map, and are
     // joined before any of it is destroyed (SpecPass's destructor). After the table, which it refers to.
@@ -535,10 +533,6 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                   cfg_.cache_owner_cap_pct * (cfg_.flat_cache_bytes * FlatCache::kSlotPercent / 100) /
                       100} {
     flat_cache_.set_keep_pool_fills(cfg_.pool_fill_keep);
-    if (cfg_.read_meter && cfg_.log_detail) {
-        // The device inflight meter: its file resolves once here (--read-meter; --log-detail prints it).
-        read_meter_.open_meter(std::string{}, db_.path().string());
-    }
     // Batch mode reads its ancestors out of the window (the headers of blocks
     // the database does not hold exist only there); with the cache off, the
     // first block of the batch would rebuild the set from the database and
@@ -1758,23 +1752,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         //! --log-detail (§1.7.1): the engine class's entry samples and whether to meter at all.
         bool meas;
         uint64_t eng_wall0, eng_cpu0;
-        //! The device inflight meter's samples at execute()'s start (--read-meter with --log-detail).
-        bool crit_meas;
-        ReadMeter::Meters crit0;
-        ReadMeter& meter;
         ~TotalUs() {
             const auto t1 = clock::now();
             o.us.pipeline = static_cast<uint32_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-            if (crit_meas) {
-                const auto m1 = meter.meters();
-                o.us.crit_meter = true;
-                o.us.crit_samples = static_cast<uint32_t>(std::min<uint64_t>(m1.samples - crit0.samples, UINT32_MAX));
-                for (unsigned k = 0; k < ReadMeter::kBuckets; ++k) {
-                    o.us.crit_inflight[k] = static_cast<uint32_t>(std::min<uint64_t>(m1.inflight[k] - crit0.inflight[k],
-                                                                           UINT32_MAX));
-                }
-            }
             // Only a block that reached its success return has a teardown to report. One
             // that fell back keeps the re-run's (it was assigned into `out`), and the
             // total here covers both runs, as it always has.
@@ -1801,8 +1782,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             exit0 = clock::now();
         }
     } total_us{out, t_sync, t_leave, faults, mf_start, mf_thread_start, rb_start, faults_closed, t_exit0, cfg_.log_detail,
-               eng_wall0, eng_cpu0, cfg_.read_meter && cfg_.log_detail,
-               cfg_.read_meter && cfg_.log_detail ? read_meter_.meters() : ReadMeter::Meters{}, read_meter_};
+               eng_wall0, eng_cpu0};
 
     // Step 1. The Engine API contract, not an optimisation: a payload whose
     // parent we do not have is SYNCING, which is exactly what a consensus
@@ -1872,7 +1852,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
-        backend.set_read_meter(&read_meter_);  // the device inflight meter samples the serial pass's lookups
         backend.set_flat_cache(flat_reader);
         // --read-memo: off on the overlay and in a re-run; no putter of the last block is alive (joined at its hand-over).
         if (read_memo_) {
@@ -2113,10 +2092,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // cache (sharded; no merge).
         auto& node_cache = held->node_cache;
         node_cache.reserve(16384);
-        if (cfg_.warm_join_meter) held->wjm.emplace();
-        prefetch::WarmJoinMeter* const wjm = held->wjm ? &*held->wjm : nullptr;
-        node_cache.set_join_meter(wjm);
-        sp.wjm = wjm;
         sp.nocap = nocap_ahead_.get();
         // The workers run before the payload has been validated, so only a block
         // that can still be valid is speculated. Its header is judged first, by
@@ -2175,8 +2150,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
             // pool had stamped (the engine API's marks for this block; null elsewhere).
             reuse_table->meas = cfg_.log_detail;
-            reuse_table->never_meter = cfg_.log_detail && cfg_.never_meter;
-            if (reuse_table->never_meter) reuse_table->enable_never_meter();
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
             if (cfg_.log_detail) reuse_table->enable_race_meter();
@@ -2475,7 +2448,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pub_us.resize(reuse_table->size());
                 for (size_t i = 0; i < out.pub_us.size(); ++i) out.pub_us[i] = reuse_table->pub_us(i);
                 out.reexec_tx = rs.rx_tx;
-                out.never_meter = reuse_table->never_meter;
                 out.race_rows = rs.race_rows;
                 out.raced_rows = rs.raced_rows;
             }
@@ -2691,7 +2663,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             again.reuse_top_conflicts = out.reuse_top_conflicts;
             again.us.ser = out.us.ser;  // the serial pass that had the table, like the figures above
             again.reexec_tx = out.reexec_tx;
-            again.never_meter = out.never_meter;
             again.race_rows = out.race_rows;
             again.raced_rows = out.raced_rows;
             again.chain_plan = out.chain_plan;
@@ -3489,26 +3460,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.root_us.check = us_between(t_check_in, t_check_out);
         out.us.root_us.post = us_between(t_check_out, t_root_end);
         out.majflt.fold = faults_between(mf_prefetch_end, faults.sample());
-        // --warm-join-meter: the fold and root check have made every read they will; what of the items
-        // past the join's stop did they hit? Only the blocks the smoke counts.
-        if (wjm != nullptr && out.us.pf_join >= 300) {
-            const auto m = wjm->snapshot();
-            auto& u = out.us;
-            u.wjm_n = m.n;
-            u.wjm_us = m.us;
-            u.wjm_free_us = m.free_us;
-            u.wjm_free_n = m.free_n;
-            u.wjm_wall_us = m.wall_us;
-            u.wjm_wall_free_us = m.wall_free_us;
-            u.wjm_tail_us = m.tail_us;
-            for (size_t k = 0; k < m.top.size(); ++k) {
-                u.wjm_k[k] = m.top[k].kind;
-                u.wjm_g[k] = m.top[k].gas;
-                u.wjm_u[k] = m.top[k].us;
-                u.wjm_c[k] = m.top[k].uses;
-                u.wjm_s[k] = m.top[k].used;
-            }
-        }
         // The fold's class and the block's cold-read histogram, complete with the check
         // (its tasks all joined inside it, §1.7.1/§1.7.3). Nothing copied with the flag off.
         if (cfg_.log_detail) {

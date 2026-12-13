@@ -343,7 +343,6 @@ if(BUILD_TESTING)
       zilk_core/node/steady_sync_test.cpp
       zilk_core/node/warm_queue_test.cpp
       zilk_core/node/cap_adapt_test.cpp
-      zilk_core/node/warm_join_meter_test.cpp
       zilk_core/node/warm_tool_test.cpp
       zilk_core/node/spec_chains_test.cpp
       zilk_core/node/host_differential_test.cpp
@@ -387,7 +386,6 @@ if(BUILD_TESTING)
       zilk_core/node/txpool_test.cpp
       zilk_core/node/front_overlap_test.cpp
       zilk_core/node/certain_prefetch_test.cpp
-      zilk_core/node/read_meter_test.cpp
       zilk_core/node/spec_scout_test.cpp
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp
