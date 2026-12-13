@@ -123,6 +123,7 @@ class SpecChains {
     //! The chains whose own sum exceeds the cap: left out as a whole, before any worker starts.
     size_t over_cap_chains() const noexcept { return over_cap_.size(); }
     size_t over_cap_txs() const noexcept { return over_cap_txs_; }
+    std::span<const Chain> over_cap() const noexcept { return over_cap_; }
     //! The claimable chains in the order they are claimed in, and the transactions of one.
     std::span<const Chain> in_claim_order() const noexcept { return chains_; }
     std::span<const size_t> indices(const Chain& c) const noexcept {
