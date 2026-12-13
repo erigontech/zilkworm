@@ -263,7 +263,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--key-prefetch-threads", "0", nullptr,
      "the early flat-state readers were measured to add queue depth on the drive without saving time and removed; the speculative workers and the fold's prefetch read the same keys"},
     {"--exec-start-frac", "1", "1.0",
-     "the serial pass waits for all the speculated transactions again (--exec-start-cap-ms and --spec-race release it early)"},
+     "the serial pass waits for all the speculated transactions again (--exec-start-cap-us and --spec-race release it early)"},
     {"--reuse-fallback-every", "0", nullptr, "a test hook, set by the tests only"},
     {"--respec-chain", "on", nullptr,
      "chain mode is the only one: a transaction that reads what a predicted conflict wrote waits for that writer's second capture"},
@@ -316,6 +316,12 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "no run ever set a claim grace: the serial pass takes a queued second capture at once, as it always did"},
     {"--payload-sax", "off", nullptr,
      "the single-pass payload parse saved nothing (the lexer is the cost) and is removed"},
+    {"--exec-start-cap-ms", "0", nullptr,
+     "the cap's unit is microseconds now: --exec-start-cap-us carries it"},
+    {"--exec-start-cap-us-choices", "", nullptr,
+     "a drawn cap lost +2.60 ms at 1000 and was flat at 1500-2000; the cap learner replaces it (--exec-start-cap adapt)"},
+    {"--io-width-choices", "", nullptr,
+     "the drawn io width had no verdict on node A and was worse on node B, and is removed"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -719,14 +725,7 @@ void usage() {
         "                         (default 64; 0 = all of them). Each has a read on the\n"
         "                         drive: the NVMe answers at its usual latency to some\n"
         "                         16-32 reads in flight and slowly past that\n"
-        "                         (docs/host-exec/speed-loop.md). --io-width-choices\n"
-        "                         can lower it per block\n"
-        "  --io-width-choices <a,b,..> each block draws one of these widths (the most\n"
-        "                         prefetch readers and warm threads that take work; the\n"
-        "                         others idle for the block) and its VALID line has io_w.\n"
-        "                         Its own salted hash of the block number, independent of\n"
-        "                         the other random arms; caps --prefetch-threads and\n"
-        "                         --warm-width. For A/B in one run; every entry >= 1\n"
+        "                         (docs/host-exec/speed-loop.md)\n"
         "  --respec <on|off>\n"
         "                         run the transactions whose speculative capture the serial\n"
         "                         pass is predicted to find stale (a hot token balance, a pool,\n"
@@ -736,7 +735,7 @@ void usage() {
         "                         checks are the same: only the work moves). on (the default:\n"
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
         "                         Needs --reuse-speculation shadow or on and\n"
-        "                         no --exec-start-cap-ms/-us/-us-choices\n"
+        "                         no --exec-start-cap-us\n"
         "  --respec-threads <n>   threads for it (default 8), kept for life, each with a reader\n"
         "                         slot\n"
         "  --respec-wait-us <n>   the serial pass waits for a second capture that a thread is\n"
@@ -809,19 +808,13 @@ void usage() {
         "                         commit on one parked worker thread (no thread per block) and free\n"
         "                         the witness/BAL recorders after the reply (default on). random:\n"
         "                         each block draws on/off; its VALID line has fixed_off 0/1\n"
-        "  --exec-start-cap-ms <n> release the serial execution once the speculation has run <n> ms\n"
-        "                         (default 0 = no cap)\n"
-        "                         (--exec-start-cap-ms 0 is the same as unset)\n"
-        "  --exec-start-cap-us <n> the same cap in microseconds; 0 = release at once (the workers\n"
-        "                         run beside the serial pass). Counted from the start of the\n"
-        "                         speculation stage (before its setup: read us.spec_setup with it).\n"
-        "                         Default 2000 with the race (none without it); an explicit\n"
-        "                         ms cap or choices replaces it. At most one of the three cap flags\n"
-        "  --exec-start-cap-us-choices <a,b,..> each block draws one of these caps (us; its own salted\n"
-        "                         hash of its number, independent of the other random arms) and its VALID\n"
-        "                         line has cap_us (none on a block that is not speculated). For A/B in one run\n"
+        "  --exec-start-cap-us <n> release the serial execution once the speculation has run <n>\n"
+        "                         us; 0 = release at once (the workers run beside the serial pass).\n"
+        "                         Counted from the start of the speculation stage (before its setup:\n"
+        "                         read us.spec_setup with it). Default 2000 with the race (none\n"
+        "                         without it)\n"
         "  --exec-start-cap <fixed|random|adapt|adapt-ab>\n"
-        "                         fixed (default): the -ms/-us/-us-choices cap. random: each block draws\n"
+        "                         fixed (default): the -us cap. random: each block draws\n"
         "                         one of 500/750/1000/1500/2000 us (its own coin; none of the three flags\n"
         "                         above). adapt: the cap is learned per header gasUsed (4 buckets, edges\n"
         "                         the running quartiles of the last 1000 blocks; a cell's score is the\n"
@@ -835,7 +828,7 @@ void usage() {
         "                         <--cache-persist dir>/cap-adapt.bin, saved every 100 blocks and at\n"
         "                         stop, loaded at start (a corrupt file starts fresh).\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
-        "                         at the cap (--exec-start-cap-ms/-us/-us-choices, default 2000 us)\n"
+        "                         at the cap (--exec-start-cap-us, default 2000 us)\n"
         "                         and let it run beside the workers still going: it\n"
         "                         takes each capture as it is published, waits -- at\n"
         "                         most --spec-race-wait-us, and a budget for the block\n"
@@ -1305,12 +1298,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     size_t cache_owner_cap_pct = 0;          // --cache-owner-cap <pct>; 0 = no cap (today)
     size_t state_cache_gb = 0;               // --state-cache-gb <n> (>= 1); unset = the per-cache flags stand
     bool state_cache_gb_given = false;
-    uint32_t exec_start_cap_ms = 0;
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
-    std::vector<uint32_t> exec_start_cap_us_choices;  // --exec-start-cap-us-choices a,b,c
     std::optional<CapMode> exec_start_cap;  // --exec-start-cap fixed|random|adapt|adapt-ab
-    std::vector<unsigned> io_width_choices;  // --io-width-choices a,b,c
     uint8_t reuse_mode = node_defaults::kReuseMode;
     bool reuse_given = false;           // --reuse-speculation was given
     bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
@@ -1946,7 +1936,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
             respec_rounds_given = true;
         }
-        else if (a == "--exec-start-cap-ms") { if (!num("--exec-start-cap-ms", exec_start_cap_ms, 0, kAnyValue)) return 2; }
         else if (a == "--exec-start-cap") {
             const std::string v = next("--exec-start-cap");
             if (v == "fixed") exec_start_cap = CapMode::kFixed;
@@ -1954,32 +1943,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "adapt") exec_start_cap = CapMode::kAdapt;
             else if (v == "adapt-ab") exec_start_cap = CapMode::kAdaptAb;
             else { std::fprintf(stderr, "--exec-start-cap: fixed, random, adapt or adapt-ab\n"); return 2; }
-        }
-        else if (a == "--exec-start-cap-us-choices") {
-            const std::string v = next("--exec-start-cap-us-choices");
-            exec_start_cap_us_choices.clear();
-            size_t at = 0;
-            while (true) {
-                const size_t comma = v.find(',', at);
-                uint32_t one = 0;
-                if (!uint_flag("--exec-start-cap-us-choices", v.substr(at, comma - at), 0, kAnyValue, one)) return 2;
-                exec_start_cap_us_choices.push_back(one);
-                if (comma == std::string::npos) break;
-                at = comma + 1;
-            }
-        }
-        else if (a == "--io-width-choices") {
-            const std::string v = next("--io-width-choices");
-            io_width_choices.clear();
-            size_t at = 0;
-            while (true) {
-                const size_t comma = v.find(',', at);
-                uint32_t one = 0;
-                if (!uint_flag("--io-width-choices", v.substr(at, comma - at), 1, kMaxThreads, one)) return 2;
-                io_width_choices.push_back(one);
-                if (comma == std::string::npos) break;
-                at = comma + 1;
-            }
         }
         else if (a == "--exec-start-cap-us") {
             if (!num("--exec-start-cap-us", exec_start_cap_us, 0, kAnyValue)) return 2;
@@ -2247,25 +2210,18 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (pass_ahead_k != Knob::Off && spec_race_serial && *spec_race_serial == Knob::Off) {
         warn("--pass-ahead has no effect without --spec-race-serial");
     }
-    if ((exec_start_cap_ms != 0) + exec_start_cap_us_given + !exec_start_cap_us_choices.empty() > 1) {
-        std::fprintf(stderr, "--exec-start-cap-ms, --exec-start-cap-us and --exec-start-cap-us-choices all set the cap: "
-                             "give one\n");
-        return 2;
-    }
     if (exec_start_cap && (*exec_start_cap == CapMode::kRandom || *exec_start_cap == CapMode::kAdapt) &&
-        (exec_start_cap_ms != 0 || exec_start_cap_us_given || !exec_start_cap_us_choices.empty())) {
-        std::fprintf(stderr, "--exec-start-cap random/adapt draws the cap itself: drop --exec-start-cap-ms/-us/-us-choices\n");
+        exec_start_cap_us_given) {
+        std::fprintf(stderr, "--exec-start-cap random/adapt draws the cap itself: drop --exec-start-cap-us\n");
         return 2;
     }
-    if (exec_start_cap && *exec_start_cap == CapMode::kAdaptAb &&
-        (exec_start_cap_ms != 0 || exec_start_cap_us_given || !exec_start_cap_us_choices.empty())) {
-        std::fprintf(stderr, "--exec-start-cap adapt-ab keeps the fixed 2000 us control: drop --exec-start-cap-ms/-us/-us-choices\n");
+    if (exec_start_cap && *exec_start_cap == CapMode::kAdaptAb && exec_start_cap_us_given) {
+        std::fprintf(stderr, "--exec-start-cap adapt-ab keeps the fixed 2000 us control: drop --exec-start-cap-us\n");
         return 2;
     }
-    if ((exec_start_cap_ms != 0 || exec_start_cap_us_given || !exec_start_cap_us_choices.empty() ||
-         (exec_start_cap && *exec_start_cap != CapMode::kFixed)) &&
+    if ((exec_start_cap_us_given || (exec_start_cap && *exec_start_cap != CapMode::kFixed)) &&
         prewarm_threads <= 1) {
-        warn("--exec-start-cap-ms/-us has no effect without a speculative pass (--prewarm-threads above 1)");
+        warn("--exec-start-cap-us has no effect without a speculative pass (--prewarm-threads above 1)");
     }
     if (warm_width_given && prewarm_threads <= 1) {
         warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
@@ -2349,12 +2305,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (spec_race && (respec_given || spec_race_given)) {
             warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
                  "published (the runs it starts for the rest are wasted, never wrong)");
-        } else if (exec_start_cap_ms != 0 ||
-                   ((exec_start_cap_us_given || !exec_start_cap_us_choices.empty() ||
-                     (exec_start_cap && *exec_start_cap != CapMode::kFixed)) &&
-                    !spec_race)) {
+        } else if ((exec_start_cap_us_given || (exec_start_cap && *exec_start_cap != CapMode::kFixed)) && !spec_race) {
             warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
-                 "(--exec-start-cap-ms/-us/-us-choices release it early)");
+                 "(--exec-start-cap-us releases it early)");
         }
     }
     if (respec_given && !respec && (respec_job_gas_used || respec_job_gas_random)) {
@@ -2633,7 +2586,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.cache_policy = cache_policy == "s3fifo" ? zilkworm::host::CachePolicy::kS3Fifo
                                           : zilkworm::host::CachePolicy::kClock;
     pc.cache_owner_cap_pct = cache_owner_cap_pct;
-    pc.exec_start_cap_ms = exec_start_cap_ms;
     if (exec_start_cap) pc.exec_start_cap = *exec_start_cap;
     if (pc.exec_start_cap == CapMode::kAdapt || pc.exec_start_cap == CapMode::kAdaptAb) {
         // The learner's table sits beside the --cache-persist files; without that dir it lives in the process only.
@@ -2647,11 +2599,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         // random/adapt draw the cap themselves; no fixed cap (the race's default included)
     } else if (exec_start_cap_us_given) {
         pc.exec_start_cap_us = exec_start_cap_us;
-    } else if (spec_race && exec_start_cap_ms == 0 && exec_start_cap_us_choices.empty()) {
-        pc.exec_start_cap_us = node_defaults::kExecStartCapUs;  // the race's cap; an explicit ms/choices cap wins
+    } else if (spec_race) {
+        pc.exec_start_cap_us = node_defaults::kExecStartCapUs;  // the race's cap
     }
-    pc.exec_start_cap_us_choices = exec_start_cap_us_choices;
-    pc.io_width_choices = io_width_choices;
     pc.reuse_mode = reuse_mode;
     pc.spec_race = spec_race;
     pc.spec_race_wait_us = spec_race_wait_us;
@@ -2770,11 +2720,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);
         pr("emit_witness", pc.emit_witness);
-        pr("exec_start_cap_ms", pc.exec_start_cap_ms);
         pr("exec_start_cap", static_cast<uint8_t>(pc.exec_start_cap));  // 0 fixed, 1 random, 2 adapt, 3 adapt-ab
         pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
-        pr("exec_start_cap_us_choices", pc.exec_start_cap_us_choices.size());
-        pr("io_width_choices", pc.io_width_choices.size());
         pr("extent_prefault", u(pc.extent_prefault) + 8 * u(pc.extent_prefault_random));
         pr("fed_defer", pc.fed_defer + 2 * pc.fed_defer_random);
         pr("fixed_off_path", pc.fixed_off_path + 2 * pc.fixed_off_path_random);

@@ -106,9 +106,6 @@ class BlockPipeline {
         std::function<void(unsigned, const evmc::address&, const evmc::bytes32&)> spec_read_probe_for_test;
         //! --spec-scout: called on the reading thread for every placeholder a scout run is answered. Must not throw.
         std::function<void()> scout_placeholder_for_test;
-        //! --io-width-choices: called on the engine thread with the number of prefetch readers a block runs (once per
-        //! block whose prefetch had jobs).
-        std::function<void(unsigned)> prefetch_width_probe_for_test;
         //! --spec-scout: every scout-mode code read is a placeholder, even a cached one (accounts stay real).
         bool scout_code_miss_for_test{false};
         //! --pass-ahead: the engine thread holds this long after starting the walker (a long raced tx).
@@ -205,11 +202,6 @@ class BlockPipeline {
         //! could not hold a slot each in the database's reader table (the
         //! pool's threads keep one for life): see fit_reader_budget.
         unsigned prefetch_threads{16};
-        //! --io-width-choices: each block draws one of these as the most prefetch readers and warming threads that take
-        //! work (its own salted hash of its number, uniform, independent of the other arms); the rest idle for the block,
-        //! no thread churn. Caps prefetch_threads and warm_width (and the after-reply drain's kWarmLateWidth). VALID
-        //! line io_w. Empty = off: every thread, as without the flag. Entries >= 1.
-        std::vector<unsigned> io_width_choices;
         //! Speculatively execute the block's transactions on this many threads
         //! against the parent state before the real, serial execution, purely
         //! to pull their read set (flat rows and code) into the page cache and
@@ -239,7 +231,7 @@ class BlockPipeline {
         //! (docs/host-exec/speed-loop.md, "Drive queue-depth probe"). 0: no limit, every thread that is done warms.
         unsigned warm_width{24};
         //! Re-speculation (respec.hpp). Needs a speculative pass with reuse (reuse_mode), and the serial pass started only
-        //! once every worker has run (no exec_start_cap_ms/_us/_us_choices; with the race it plans on the captures that
+        //! once every worker has run (no exec_start_cap_us; with the race it plans on the captures that
         //! have published): else the block gets respec_mode 2 on the
         //! VALID line and runs as if off. The transactions whose first capture the version map says will fail its check are
         //! run again on `respec_threads` threads of their own, against the state the earlier ones are predicted to leave,
@@ -373,23 +365,16 @@ class BlockPipeline {
         //! dir's cap-adapt.bin, which the CLI derives). Empty = no persistence.
         std::string exec_cap_table;
         //! Release the serial execution once the speculative pass has run this long, instead of waiting for the
-        //! slowest worker; the rest keep running alongside it. With the race (--spec-race) the release is at this
-        //! cap (4 ms when it is unset). 0 = no cap.
-        uint32_t exec_start_cap_ms{0};
-        //! The same cap in microseconds (--exec-start-cap-us); wins over exec_start_cap_ms. Every cap is counted from
+        //! slowest worker; the rest keep running alongside it (--exec-start-cap-us). Every cap is counted from
         //! the start of the speculation stage (before its setup; us.spec_setup is the part of it before the launch). 0 = release at once, the
-        //! workers run beside the serial pass. Unset: exec_start_cap_ms (the race's 4 ms when that is 0 too).
+        //! workers run beside the serial pass. Unset: the race's 4 ms, when the race is on.
         std::optional<uint32_t> exec_start_cap_us;
-        //! --exec-start-cap-us-choices: each block draws one of these as its cap (its own salted hash, uniform, independent
-        //! of the other arms) and the VALID line says which (cap_us). Wins over exec_start_cap_us. Empty = off.
-        std::vector<uint32_t> exec_start_cap_us_choices;
         //! Keep what the speculative pass produced per transaction and let the
         //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
         //! and compare; changes nothing), 2 = apply (a capture whose every
         //! observation still holds is applied instead of executed).
         uint8_t reuse_mode{0};
-        //! With reuse on (--reuse-speculation on): release the serial pass at the barrier's cap (exec_start_cap_us_choices,
-        //! exec_start_cap_us, exec_start_cap_ms, 4 ms when all are unset) instead of waiting for every worker, and let it run beside the workers still
+        //! With reuse on (--reuse-speculation on): release the serial pass at the barrier's cap (exec_start_cap_us, 4 ms when it is unset) instead of waiting for every worker, and let it run beside the workers still
         //! going: it takes each capture as it is published, waits -- at most spec_race_wait_us, and
         //! spec_race_budget_us in all for a block -- for one that is still being made (ReuseTable::capture_for_serial),
         //! and executes what no worker has begun. What the workers go on to publish behind it is never read. The

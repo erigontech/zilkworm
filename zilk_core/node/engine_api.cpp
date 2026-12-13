@@ -1185,7 +1185,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (job.out.cap_arm ? ",\"cap_arm\":" + std::to_string(*job.out.cap_arm) : std::string{}) +
                                 (job.out.cap_level ? ",\"cap_level\":" + std::to_string(*job.out.cap_level) : std::string{}) +
                                 (job.out.cap_bucket ? ",\"cap_bucket\":" + std::to_string(*job.out.cap_bucket) : std::string{}) +
-                                (job.out.io_w ? ",\"io_w\":" + std::to_string(*job.out.io_w) : std::string{}) +
                                 // --warm-stream: the arm, paths queued inside runs, flushes, runs at the cap, ring keys, drops.
                                 (job.out.ws ? ",\"ws\":{\"arm\":" + std::to_string(job.out.ws->arm ? 1 : 0) +
                                                   ",\"pub\":" + std::to_string(job.out.ws->pub) +

@@ -886,7 +886,7 @@ void SpecPass::stream_pass() noexcept {
     }
 }
 
-void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned io_width) {
+void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     spec_race = reuse_table && cfg.spec_race;
     const unsigned W = static_cast<unsigned>(
         std::min<size_t>(cfg.prewarm_threads, block.transactions.size()));
@@ -964,11 +964,8 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     spec_slots.resize(W);
     if (wjm != nullptr) wjm->size(W);  // before any worker reads its slot
     if (shared_warm) {
-        // --io-width-choices: the block's cap lowers each queue's own width (a width of 0 is no limit, so the cap
-        // itself is the width then).
-        const unsigned warm_w = io_width == 0 ? cfg.warm_width
-                               : (cfg.warm_width == 0 ? io_width : std::min(cfg.warm_width, io_width));
-        warm_width = warm_w;
+        warm_width = cfg.warm_width;
+        const unsigned warm_w = warm_width;
         warm_queue.emplace(spawned, W, &spec_cancel, warm_w);  // the written keys' paths: before the reply
         // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
         // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
@@ -978,7 +975,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
         stream = !late_class && (cfg.warm_stream || (cfg.warm_stream_random && warm_stream_arm(block.header.number)));
         if (stream && reuse_table) stream_ring.emplace(&reuse_table->own_run);
         if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel,
-                                          io_width == 0 ? kWarmLateWidth : std::min(kWarmLateWidth, io_width));
+                                          kWarmLateWidth);
         else warm_late.emplace(spawned + (stream_ring ? 1u : 0u), W, &spec_cancel, warm_w);  // now-mode: the one queue's width
         // The arm is --warm-reads' own: armcheck pairs the flag's draws.
         if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = warm_reads_late_for(cfg, block.header.number);
@@ -1007,9 +1004,9 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     // pass, which goes on behind the stragglers. With the race the
     // cap alone bounds the wait: past it the serial pass takes what has published as it
     // goes and executes what no worker has begun.
-    // Cap in us from t_pre (the stage's start, setup included): --exec-start-cap random/adapt/adapt-ab, else choices, --exec-start-cap-us, else --exec-start-cap-ms, else the race's 4 ms; none: no cap.
+    // Cap in us from t_pre (the stage's start, setup included): --exec-start-cap random/adapt/adapt-ab, else --exec-start-cap-us, else the race's 4 ms; none: no cap.
     const auto cap_choice = exec_cap_choice(cfg.exec_start_cap, cap_adapt, block.header.number, block.header.gas_used);
-    const auto asked_us = cap_choice.us ? cap_choice.us : exec_cap_us_for(cfg, block.header.number);
+    const auto asked_us = cap_choice.us ? cap_choice.us : cfg.exec_start_cap_us;
     out.exec_cap_us = asked_us;
     if (cap_choice.drew) {
         out.cap_arm = cap_choice.arm;
@@ -1018,7 +1015,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     }
     if (cfg.respec_late_sweep_random) out.late_sweep_arm = late_sweep_for(cfg, block.header.number);
     if (asked_us) release_cap_us = *asked_us;
-    else if (cfg.exec_start_cap_ms != 0) release_cap_us = uint64_t{cfg.exec_start_cap_ms} * 1000;
     else if (spec_race) release_cap_us = 4000;
     t_stage0 = t_pre;
     spec_need = spec_total;

@@ -1364,15 +1364,6 @@ TEST_CASE("node_defaults::demote fills the race's cap only where no cap is set",
         node_defaults::demote(pc, 8);
         CHECK(pc.exec_start_cap_us == 750u);
     }
-    SECTION("an ms cap or choices: no us cap") {
-        pc.exec_start_cap_ms = 3;
-        node_defaults::demote(pc, 8);
-        CHECK_FALSE(pc.exec_start_cap_us.has_value());
-        pc.exec_start_cap_ms = 0;
-        pc.exec_start_cap_us_choices = {250, 500};
-        node_defaults::demote(pc, 8);
-        CHECK_FALSE(pc.exec_start_cap_us.has_value());
-    }
 }
 
 TEST_CASE("Plan 4's VALID-line members: parts clocks, coldmiss_static and the refault additions, each under its own name",

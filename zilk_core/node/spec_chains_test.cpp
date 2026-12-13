@@ -854,9 +854,7 @@ struct RigOptions {
     uint32_t race_wait_us{0};         //!< Config::spec_race_wait_us (0: the default 2000)
     uint32_t race_budget_us{0};       //!< Config::spec_race_budget_us (0: the default 6000)
     uint32_t race_run_cap_us{0};      //!< Config::spec_race_run_cap_us (0: the default 200'000)
-    uint32_t exec_start_cap_ms{0};    //!< Config::exec_start_cap_ms (0: the race's default 4 ms release)
-    std::optional<uint32_t> exec_start_cap_us;  //!< Config::exec_start_cap_us (unset: the ms cap)
-    std::vector<uint32_t> exec_start_cap_us_choices;  //!< Config::exec_start_cap_us_choices (empty: off)
+    std::optional<uint32_t> exec_start_cap_us;  //!< Config::exec_start_cap_us (unset: the race's default)
     bool respec{false};  //!< Config::respec; its threads default to Config's
     unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
@@ -868,7 +866,6 @@ struct RigOptions {
     bool witness{true};
     bool ancestor_cache{true};
     unsigned prefetch_threads{4};    //!< Config::prefetch_threads
-    std::vector<unsigned> io_width_choices;  //!< Config::io_width_choices (empty: off)
     bool rwo{false};                 //!< Config::root_writes_only (with witness_defer)
     bool skip_warmed{false};         //!< Config::prefetch_skip_warmed
     bool read_probe{false};  //!< TestHooks::spec_read_probe_for_test is set (to Probe::read)
@@ -933,10 +930,7 @@ struct Rig {
         if (o.race_wait_us != 0) pc.spec_race_wait_us = o.race_wait_us;
         if (o.race_budget_us != 0) pc.spec_race_budget_us = o.race_budget_us;
         if (o.race_run_cap_us != 0) pc.spec_race_run_cap_us = o.race_run_cap_us;
-        pc.exec_start_cap_ms = o.exec_start_cap_ms;
         pc.exec_start_cap_us = o.exec_start_cap_us;
-        pc.exec_start_cap_us_choices = o.exec_start_cap_us_choices;
-        pc.io_width_choices = o.io_width_choices;
         pc.respec = o.respec;
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
@@ -2351,11 +2345,11 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     Rigs rigs;
     rigs.add("reexec_off", {.workers = 4, .reuse = 2});
     rigs.add("reexec_bounded", {.workers = 4, .reuse = 2, .race = true,
-                                .exec_start_cap_ms = 1});
+                                .exec_start_cap_us = 1000});
     rigs.add("reexec_max", {.workers = 4, .reuse = 2, .race = true,
-                            .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1});
+                            .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000});
     rigs.add("reexec_capped", {.workers = 4, .reuse = 2, .race = true,
-                               .race_reexec_max_gas = 100'000, .race_run_cap_us = 10'000, .exec_start_cap_ms = 1});
+                               .race_reexec_max_gas = 100'000, .race_run_cap_us = 10'000, .exec_start_cap_us = 1000});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(900 + i));
     senders.push_back(acct(7));
@@ -2399,54 +2393,20 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     CHECK(outs[3].us.spec_exec_missing == 1);
 }
 
-TEST_CASE("exec_cap_us_for: unset is unset, a fixed cap is fixed, choices are drawn evenly and by the number alone",
-          "[node][spec][cap]") {
+TEST_CASE("arm draws: every arm's coin is even and by the number alone", "[node][spec][cap][arms]") {
     BlockPipeline::Config c{};
-    CHECK_FALSE(exec_cap_us_for(c, 7).has_value());
-    c.exec_start_cap_us = 250;
-    CHECK(exec_cap_us_for(c, 7) == 250u);
-    c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
-    size_t seen[4] = {0, 0, 0, 0};
-    for (uint64_t n = 24'000'000; n < 24'002'000; ++n) {
-        const auto v = exec_cap_us_for(c, n);
-        REQUIRE(v.has_value());
-        CHECK(v == exec_cap_us_for(c, n));
-        ++seen[*v == 0 ? 0 : *v == 1000 ? 1 : *v == 2000 ? 2 : 3];
-    }
-    for (const size_t k : seen) {
-        CHECK(k > 400);
-        CHECK(k < 600);
-    }
-}
-
-TEST_CASE("arm draws: the cap's coin is independent of the late sweep's, read memo's and code ref's; even, by the number alone",
-          "[node][spec][cap][arms]") {
-    BlockPipeline::Config c{};
-    c.exec_start_cap_us_choices = {0, 1000, 2000, 4000};
     c.respec_late_sweep_random = true;
-    constexpr size_t kBlocks = 100'000;  // 24 cells at +/-5%: 10k blocks leaves a ~5% chance that one cell falls outside
-    size_t cell[4][2] = {}, memo_cell[4][2] = {}, ref_cell[4][2] = {};
+    constexpr size_t kBlocks = 100'000;
+    size_t late_cell[2] = {};
     for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
-        const auto cap = exec_cap_us_for(c, n);
-        REQUIRE(cap.has_value());
         const bool late = late_sweep_for(c, n);
         CHECK(late == late_sweep_for(c, n));
-        const size_t k = *cap == 0 ? 0 : *cap == 1000 ? 1 : *cap == 2000 ? 2 : 3;
-        ++cell[k][late ? 1 : 0];
-        ++memo_cell[k][read_memo_arm(n) ? 1 : 0];
-        ++ref_cell[k][loop_code_ref_arm(n) ? 1 : 0];
+        ++late_cell[late ? 1 : 0];
     }
-    const auto check_grid = [&](const size_t (&grid)[4][2]) {
-        for (const auto& row : grid) {
-            for (const size_t k : row) {
-                CHECK(k > kBlocks / 8 * 95 / 100);
-                CHECK(k < kBlocks / 8 * 105 / 100);
-            }
-        }
-    };
-    check_grid(cell);
-    check_grid(memo_cell);
-    check_grid(ref_cell);
+    for (const size_t k : late_cell) {
+        CHECK(k > kBlocks / 2 * 95 / 100);
+        CHECK(k < kBlocks / 2 * 105 / 100);
+    }
     // the flag alone, unless random
     c.respec_late_sweep_random = false;
     CHECK_FALSE(late_sweep_for(c, 5));
@@ -2479,26 +2439,6 @@ TEST_CASE("arm draws: the cap's coin is independent of the late sweep's, read me
     for (uint64_t k = 0; k < kBlocks; ++k) scanned += payload_scan_arm(k) ? 1u : 0u;
     CHECK(scanned > kBlocks / 2 * 95 / 100);
     CHECK(scanned < kBlocks / 2 * 105 / 100);
-}
-
-TEST_CASE("io_width_for: unset is no cap, choices are drawn evenly and by the number alone", "[node][spec][io]") {
-    BlockPipeline::Config c{};
-    CHECK(io_width_for(c, 7) == 0u);
-    c.io_width_choices = {32, 64};
-    size_t cell[2][2] = {};  // the width x read-memo's coin: the two draws must be independent
-    constexpr size_t kBlocks = 100'000;
-    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
-        const unsigned w = io_width_for(c, n);
-        CHECK((w == 32 || w == 64));
-        CHECK(w == io_width_for(c, n));
-        ++cell[w == 32 ? 0 : 1][read_memo_arm(n) ? 1 : 0];
-    }
-    for (const auto& row : cell) {
-        for (const size_t k : row) {
-            CHECK(k > kBlocks / 4 * 95 / 100);
-            CHECK(k < kBlocks / 4 * 105 / 100);
-        }
-    }
 }
 
 TEST_CASE("parse_knob: on and off as before, random only where allowed", "[node][arms]") {
@@ -2623,8 +2563,6 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
     rigs.add("cap_us0_late", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 0, .respec = true,
                               .respec_late_sweep = true});
     rigs.add("cap_off", {.workers = 4, .reuse = 2});
-    rigs.add("cap_choices", {.workers = 4, .reuse = 2, .race = true,
-                             .exec_start_cap_us_choices = {0, 500, 4000}});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(900 + i));
     senders.push_back(acct(7));
@@ -2646,15 +2584,11 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
     CHECK(outs[3].us.prewarm >= 4'000);
     // Released before the monster ran: the pass found it unfinished.
     CHECK(outs[1].spec_left > 0);
-    // cap_us on the VALID line: only where a cap was asked for; a choice from the list, the one the block's number draws.
+    // cap_us on the VALID line: only where a cap was asked for.
     CHECK_FALSE(outs[0].exec_cap_us.has_value());
     CHECK_FALSE(outs[6].exec_cap_us.has_value());
     CHECK(outs[1].exec_cap_us == 0u);
     CHECK(outs[2].exec_cap_us == 500u);
-    const auto drawn = exec_cap_us_for(rigs.rigs[7]->pipe->config(), 3);
-    REQUIRE(drawn.has_value());
-    CHECK((*drawn == 0 || *drawn == 500 || *drawn == 4000));
-    CHECK(outs[7].exec_cap_us == drawn);
     // A second block with a nonce chain per sender, run on the same rigs.
     std::vector<silkworm::Transaction> txs2;
     for (size_t k = 0; k < 4; ++k) {
@@ -2662,52 +2596,6 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
         txs2.push_back(make_tx(senders[k], 2, acct(9700 + k)));
     }
     (void)rigs.run_valid({}, txs2);
-}
-
-TEST_CASE("BlockPipeline: --io-width-choices caps the prefetch readers and the warming width per block; off is "
-          "unchanged",
-          "[node][spec][pipeline][io]") {
-    // Four blocks, numbers 2..5: the draws from {2, 4} are 4, 4, 4, 2, so the width flips between blocks.
-    Rigs rigs;
-    RigOptions opts{.workers = 4, .reuse = 2, .prefetch_threads = 4};
-    rigs.add("iow_off", opts);
-    opts.io_width_choices = {2, 4};
-    rigs.add("iow_on", opts);
-    std::vector<unsigned> nt_seen;
-    rigs.rigs[1]->hooks.prefetch_width_probe_for_test = [&nt_seen](unsigned n) { nt_seen.push_back(n); };
-    std::vector<evmc::address> senders;
-    for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(700 + i));  // four transactions: the speculative pass runs
-    rigs.universe = senders;
-    std::vector<BlockPipeline::Outcome> off_outs, on_outs;
-    const auto take = [&](const std::vector<BlockPipeline::Outcome>& outs) {
-        off_outs.push_back(outs[0]);
-        on_outs.push_back(outs[1]);
-    };
-    std::vector<silkworm::Withdrawal> w;
-    for (size_t i = 0; i < senders.size(); ++i) w.push_back({i, 1000 + i, senders[i], 100'000'000'000ull});
-    (void)rigs.run_valid(w, {});  // block 2: the fund, no transactions: nothing warms, so not scored here
-    nt_seen.clear();
-    for (uint64_t k = 0; k < 3; ++k) {
-        std::vector<silkworm::Transaction> txs;
-        for (size_t s = 0; s < senders.size(); ++s) txs.push_back(make_tx(senders[s], k, acct(7600 + 10 * k + s)));
-        take(rigs.run_valid({}, txs));  // blocks 3, 4, 5
-    }
-    BlockPipeline::Config exp{};
-    exp.io_width_choices = {2, 4};
-    CHECK(nt_seen.size() == on_outs.size());
-    size_t drew[2] = {};  // how many blocks drew each width
-    for (size_t i = 0; i < on_outs.size(); ++i) {
-        const unsigned drew_w = io_width_for(exp, 3 + i);
-        CHECK_FALSE(off_outs[i].io_w.has_value());
-        REQUIRE(on_outs[i].io_w.has_value());
-        CHECK(*on_outs[i].io_w == drew_w);
-        CHECK(nt_seen[i] == std::min(4u, drew_w));   // the prefetch ran that many readers
-        CHECK(on_outs[i].us.warm_width == drew_w);   // the warming's queue ran that width
-        CHECK(off_outs[i].us.warm_width == 24);      // Config's default: every block, as before the flag
-        ++drew[drew_w == 2 ? 0 : 1];
-    }
-    CHECK(drew[0] > 0);
-    CHECK(drew[1] > 0);
 }
 
 TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while the pass waits leaves it nothing "
@@ -2719,7 +2607,7 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a worker that throws while
     // the pass for the cap, 200 ms, on a transaction it could do at once.
     Rigs rigs;
     Rig& rig = rigs.add("reexec_throw", {.workers = 4, .reuse = 2, .race = true,
-                                         .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1});
+                                         .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(960 + i));
     auto funded = senders;
@@ -2789,10 +2677,10 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a heavy transaction nobody
     Rigs rigs;
     rigs.add("queued_off", {.workers = 4, .reuse = 2});
     rigs.add("queued_bounded", {.workers = 4, .reuse = 2, .race = true,
-                                .exec_start_cap_ms = 1});
+                                .exec_start_cap_us = 1000});
     rigs.add("queued_max", {.workers = 4, .reuse = 2, .race = true,
                             .race_reexec_max_gas = 100'000, .race_wait_us = 20'000, .race_budget_us = 20'000,
-                            .exec_start_cap_ms = 1});
+                            .exec_start_cap_us = 1000});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 5; ++i) senders.push_back(acct(920 + i));
     senders.push_back(acct(7));
@@ -2830,13 +2718,13 @@ TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is mak
           "[node][spec][pipeline][race][respec][srace][arms]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
-    rigs.add("wait", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    rigs.add("wait", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                       .read_probe = true});
-    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                        .read_probe = true, .race_serial = true});
-    rigs.add("srace_respec", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    rigs.add("srace_respec", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                               .respec = true, .respec_late_sweep = true, .read_probe = true, .race_serial = true});
-    rigs.add("srace_random", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    rigs.add("srace_random", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                               .respec = true, .read_probe = true, .race_serial_random = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(600 + i));
@@ -2920,8 +2808,8 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a monster a worker holds is run by
     Rigs rigs;
     rigs.add("reexec_off", {.workers = 4, .reuse = 2});
     rigs.add("reexec_max", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000,
-                            .exec_start_cap_ms = 1});
-    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+                            .exec_start_cap_us = 1000});
+    rigs.add("srace", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000,
                        .race_serial = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(950 + i));
@@ -2953,7 +2841,7 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a worker that throws mid-chain whi
     Rigs rigs;
     rigs.add("control", {.workers = 4, .reuse = 2});
     rigs.add("srace_throw", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000,
-                             .exec_start_cap_ms = 1, .race_serial = true});
+                             .exec_start_cap_us = 1000, .race_serial = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(970 + i));
     auto funded = senders;
@@ -3368,7 +3256,7 @@ TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker run
           "[node][spec][pipeline][race][respec][srace][pa][arms]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
-    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000,
                           .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true,
                           .race_serial = true};
     rigs.add("pa_off", base);
@@ -3481,7 +3369,7 @@ TEST_CASE("BlockPipeline: --pass-ahead: a walker capture the raced tx makes wron
           "[node][spec][pipeline][race][respec][srace][pa]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000,
                   .respec = true, .respec_threads = 1, .respec_rounds = 3, .read_probe = true, .race_serial = true,
                   .pass_ahead = true};
     rigs.add("pa_r3", on);
@@ -3733,7 +3621,7 @@ TEST_CASE("BlockPipeline: --warm-stream under --spec-race-serial: a raced run ca
           "the ring; the blocks are the control's and the random arm is the block's draw",
           "[node][spec][pipeline][race][srace][warmstream][arms]") {
     Rigs rigs;
-    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                           .read_probe = true, .race_serial = true};
     rigs.add("srace", base);
     auto on = base;
@@ -3782,7 +3670,7 @@ TEST_CASE("BlockPipeline: --warm-stream: a raced run cancelled before its first 
           "cancel; the late arm streams nothing; root-writes-only cuts the stream at the join; the blocks agree",
           "[node][spec][pipeline][race][srace][warmstream]") {
     Rigs rigs;
-    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_ms = 1,
+    const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                           .read_probe = true, .race_serial = true};
     rigs.add("srace", base);
     auto on = base;
@@ -4112,7 +4000,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a transaction the pass runs with no cap
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
     const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000,
-                          .exec_start_cap_ms = 1, .race_serial = true};
+                          .exec_start_cap_us = 1000, .race_serial = true};
     RigOptions on = base;
     on.nocap_ahead = true;
     f.rigs.add("control", {.workers = 4, .reuse = 2});
@@ -4149,7 +4037,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead random: the arm is the block number's dr
           "in flight leaves no job running, and the next block is the control's",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions rnd{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions rnd{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                    .race_serial = true};
     RigOptions always = rnd;
     always.nocap_ahead = true;
@@ -4191,7 +4079,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a walk reads the pre-block state, the p
           "block wrote; a walker's fill is not served after the block either",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     RigOptions cached = on;
@@ -4236,7 +4124,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: the pass's end waits out a frame with n
           "are armed stops them in the pass's destructor, and the block runs again",
           "[node][spec][pipeline][race][nocap-ahead][cancel]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     f.rigs.add("control", {.workers = 4, .reuse = 2});
@@ -4286,7 +4174,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a walk with no loop of calls stays on t
           "its share of frames; --nocap-ahead-wide-at 0 walks it whole",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     RigOptions wide0 = on;
@@ -4318,7 +4206,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a kind that stalled the pass and 
           "pass's start the next time; one whose walk ended of no use is skipped 2 times, tried, skipped 4",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     on.nocap_ahead_adapt = true;
@@ -4372,7 +4260,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a walk the pass cuts short gives 
           "from the pass's start",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 30'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     on.nocap_ahead_adapt = true;
@@ -4410,7 +4298,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt random: drawn by the block number 
           "on; the kinds are learned on both arms, and the off arm walks by the gas rule",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
-    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
+    RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
                   .race_serial = true};
     on.nocap_ahead = true;
     RigOptions rnd = on;

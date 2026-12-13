@@ -50,7 +50,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
-    X(kIoWidthSalt, 0x7b1e5f3a9c2d4806ull) \
     X(kWarmSnapIoSalt, 0x3c9a1f7be2d86401ull) \
     X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
     X(kNocapAdaptSalt, 0x23628798d5272083ull) \
@@ -89,10 +88,6 @@ inline uint64_t cap_adapt_coin(uint64_t block_number) noexcept { return splitmix
 //! --exec-start-cap adapt-ab: the block's arm (1 = adapt's level, 0 = the fixed cap).
 inline bool cap_adapt_ab_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kCapAdaptAbSalt) & 1) != 0;
-}
-//! --io-width-choices: the block's index into the list (its own coin, independent of the other arms).
-inline uint64_t io_width_arm(uint64_t block_number, uint64_t n) noexcept {
-    return splitmix64(block_number ^ kIoWidthSalt) % n;
 }
 //! --loop-code-ref random: the block's arm (1 = code bodies kept by reference).
 inline bool loop_code_ref_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLoopCodeRefSalt) & 1) != 0; }

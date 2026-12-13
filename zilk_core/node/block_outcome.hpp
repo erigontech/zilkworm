@@ -505,9 +505,6 @@ struct Outcome {
     //! --exec-start-cap random|adapt: the arm (1 random, 2 adapt), the level's index (0..3) and the block's gas
     //! bucket (0..7); unset under the fixed mode.
     std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
-    //! The width --io-width-choices drew for this block (the cap on its prefetch readers and warm threads); unset
-    //! without the flag.
-    std::optional<unsigned> io_w;
     //! --warm-stream (flag on or random, speculated block): the arm and its counters; unset otherwise.
     struct WarmStream {
         bool arm{false};
