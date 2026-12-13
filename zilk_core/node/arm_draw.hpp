@@ -59,7 +59,8 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
     X(kNocapAdaptSalt, 0x23628798d5272083ull) \
     X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
-    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
+    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull) \
+    X(kWarmStreamSalt, 0x3e9a6b2d58c1f749ull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
 Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
 #undef Z6M_ARM_SALT_DEF
@@ -157,6 +158,10 @@ inline bool sweep_in_wait_arm(uint64_t block_number) noexcept {
 //! --walker-never random: the block's arm (1 = the never-queued txs run on the walker).
 inline bool walker_never_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWalkerNeverSalt) & 1) != 0;
+}
+//! --warm-stream random: the block's arm (1 = paths published inside a run).
+inline bool warm_stream_arm(uint64_t block_number) noexcept {
+    return (splitmix64(block_number ^ kWarmStreamSalt) & 1) != 0;
 }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {

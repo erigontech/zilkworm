@@ -1507,6 +1507,14 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                      : std::string{}) +
                                 (job.out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*job.out.exec_cap_us) : std::string{}) +
                                 (job.out.io_w ? ",\"io_w\":" + std::to_string(*job.out.io_w) : std::string{}) +
+                                // --warm-stream: the arm, paths queued inside runs, flushes, runs at the cap, ring keys, drops.
+                                (job.out.ws ? ",\"ws\":{\"arm\":" + std::to_string(job.out.ws->arm ? 1 : 0) +
+                                                  ",\"pub\":" + std::to_string(job.out.ws->pub) +
+                                                  ",\"fl\":" + std::to_string(job.out.ws->fl) +
+                                                  ",\"cap\":" + std::to_string(job.out.ws->cap) +
+                                                  ",\"ring\":" + std::to_string(job.out.ws->ring) +
+                                                  ",\"drop\":" + std::to_string(job.out.ws->drop) + "}"
+                                            : std::string{}) +
                                 (job.out.srace_arm ? ",\"srace\":" + std::to_string(*job.out.srace_arm ? 1 : 0) : std::string{}) +
                                 // --engine-pin-first-byte random: the request's arm (1 = pinned at the first body byte).
                                 (job.pin_fb != 2 ? ",\"pin_fb\":" + std::to_string(job.pin_fb) : std::string{}) +
