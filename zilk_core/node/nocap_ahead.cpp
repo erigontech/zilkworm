@@ -76,21 +76,27 @@ int NocapAhead::worth(const silkworm::Transaction& txn) const noexcept {
     const uint64_t key = kind_key(txn);
     const Kind& k = kinds_[key % kKinds];
     if (k.key != key) return -1;
-    return k.stall_us >= worth_us() && k.yield >= kWorthReads ? 1 : 0;
+    return k.stall_us >= worth_us() && k.skip_left == 0 ? 1 : 0;
 }
 
-void NocapAhead::learn(uint64_t key, uint64_t pass_ns, uint64_t walk_ns, uint32_t reads, bool walked) noexcept {
+void NocapAhead::learn(uint64_t key, uint64_t pass_ns, uint64_t walk_ns, int walk) noexcept {
     const auto us = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX / 8)); };
     // what the pass would have paid alone: its own run, and the reads its walk made beside it
     const uint32_t stall = us(pass_ns) + us(walk_ns);
     Kind& k = kinds_[key % kKinds];
     if (k.key != key) {
         if (pass_ns == 0 || stall < worth_us()) return;  // nothing to remember
-        k = {key, stall, walked ? reads : kWorthReads};  // unwalked: its first walk is on trust
-        return;
+        k = Kind{key, stall, 0, 0};
+    } else if (pass_ns != 0) {
+        k.stall_us = (3 * k.stall_us + stall) / 4;
     }
-    if (pass_ns != 0) k.stall_us = (3 * k.stall_us + stall) / 4;
-    if (walked) k.yield = (3 * k.yield + std::min<uint32_t>(reads, UINT32_MAX / 8)) / 4;
+    if (walk == 2) {
+        k.backoff = static_cast<uint8_t>(std::min<unsigned>(k.backoff + 1u, kMaxBackoff));
+        k.skip_left = static_cast<uint8_t>(1u << k.backoff);
+    } else if (walk == 3) {
+        k.backoff = 0;
+        k.skip_left = 0;
+    }
 }
 
 void NocapAhead::start_pending() noexcept {
@@ -135,7 +141,11 @@ void NocapAhead::start(size_t i) noexcept {
     }
     if (ctx_.adapt) {
         const int w = worth(txn);
-        if (w == 0) ++skipped_;
+        if (w == 0) {
+            ++skipped_;
+            Kind& k = kinds_[kind_key(txn) % kKinds];
+            if (k.skip_left != 0) --k.skip_left;  // one occurrence of the back-off spent
+        }
         if (w == 0 || (w < 0 && txn.gas_limit < ctx_.min_gas)) return;
     } else if (txn.gas_limit < ctx_.min_gas) {
         return;
@@ -158,6 +168,7 @@ bool NocapAhead::launch(size_t i) noexcept {
     run.walk_ns.store(0, std::memory_order_relaxed);
     run.reads.store(0, std::memory_order_relaxed);
     run.pass_ns = 0;
+    run.cut = false;
     Job job;
     job.run = &run;
     job.msg.kind = EVMC_CALL;
@@ -199,7 +210,7 @@ void NocapAhead::done(size_t i) noexcept {
     }
     // adapt: an unwalked kind that stalled the pass is remembered here; a walked one when its walk has ended (disarm)
     if (!walked && ctx_.adapt && ctx_.block != nullptr && i < ctx_.block->transactions.size() && pass_ns != 0) {
-        learn(kind_key(ctx_.block->transactions[i]), pass_ns, 0, 0, false);
+        learn(kind_key(ctx_.block->transactions[i]), pass_ns, 0, 0);
     }
 }
 
@@ -226,8 +237,11 @@ NocapAhead::Stats NocapAhead::disarm() noexcept {
         }
         for (unsigned r = 0; r < n_runs_; ++r) {
             const Run& run = runs_[r];
+            // a verdict only from a walk that ended by itself: every frame it queued was taken, or it was cut narrow
+            const bool ended = run.cut || run.ran >= run.spawned.load(std::memory_order_relaxed);
+            const bool use = run.wide || run.reads.load(std::memory_order_relaxed) >= kWorthReads;
             learn(kind_key(ctx_.block->transactions[run.tx]), run.pass_ns, run.walk_ns.load(std::memory_order_relaxed),
-                  run.reads.load(std::memory_order_relaxed), true);
+                  use ? 3 : ended ? 2 : 1);
         }
         s.skipped = std::exchange(skipped_, 0u);
         s.lat_us = lat_us_;
@@ -333,6 +347,7 @@ bool NocapAhead::take_(Job& job, bool& narrow) noexcept {
         if (!run.wide) {
             if (narrow_busy_) continue;
             if (run.ran >= kNarrowJobs) {  // no loop of calls in sight: not worth a reader
+                run.cut = true;
                 run.stop.store(1, std::memory_order_relaxed);
                 release_(run);
                 cut_.fetch_add(1, std::memory_order_relaxed);

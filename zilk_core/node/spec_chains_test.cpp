@@ -4335,8 +4335,8 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a walk with no loop of calls stays on t
     }
 }
 
-TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a kind that stalled the pass and whose walk found cold reads is walked from "
-          "the pass's start the next time; one whose walk found next to nothing is not walked again",
+TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a kind that stalled the pass and whose walk was of use is walked from the "
+          "pass's start the next time; one whose walk ended of no use is skipped 2 times, tried, skipped 4",
           "[node][spec][pipeline][race][nocap-ahead]") {
     FanRig f;
     RigOptions on{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_ms = 1,
@@ -4361,7 +4361,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a kind that stalled the pass and 
         CHECK(outs[1].us.nocap_ahead_skip == 0);
         CHECK(outs[1].us.nocap_ahead_lat_us >= 50);
     }
-    // The kv copy: walked once (not seen), its walk reads three keys -> known, not worth it: the pass runs it alone.
+    // The kv copy: walked once (not seen); its walk ends after one frame and three keys: of no use -> backed off.
     for (auto& r : f.rigs.rigs) r->probe->slow_at.store(1);
     FanRig::Txs b1;
     b1.push(f.call(5, f.kv, 0, 60'000, /*data=*/false), kKvSetGas, true);
@@ -4378,4 +4378,13 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a kind that stalled the pass and 
     CHECK(o2[1].us.nocap_ahead_txs == 0);
     CHECK(o2[1].us.nocap_ahead_skip == 1);
     CHECK(o2[1].us.nocap_ahead_jobs == 0);
+    // The back-off is 2 occurrences, then one more try (of no use again: 4 next).
+    for (const uint32_t walked : {0u, 1u, 0u}) {
+        FanRig::Txs b;
+        b.push(f.call(2, f.kv, 0, 150'000), kKvCopyAgainGas, true);
+        f.transfers(b, {0, 1, 5});
+        const auto o = f.run(b.txs, b.used, b.ok);
+        CHECK(o[1].us.nocap_ahead_txs == walked);
+        CHECK(o[1].us.nocap_ahead_skip == 1 - walked);
+    }
 }

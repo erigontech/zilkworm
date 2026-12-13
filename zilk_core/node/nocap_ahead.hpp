@@ -18,11 +18,13 @@
 //
 // Which (adapt): learned in this run, per kind of transaction (recipient + selector), nothing known in advance.
 //   stall = what the pass paid when it ran the kind itself, plus what its walk read beside it (EWMA, us)
-//   yield = cold reads its walks found (EWMA)
-//   worth walking = stall >= kWorthReads read latencies (the walkers' own, measured) AND yield >= kWorthReads
-// A kind the workers always capture in time never stalls the pass and is never walked; one whose walks find the
-// state warm stops being walked; one that stalls the pass is walked from the pass's start the next time. A kind not
-// seen yet is walked when the pass reaches it, if its gas limit is over the floor.
+//   worth walking = stall >= kWorthReads read latencies (the walkers' own, measured)
+//   back-off = a walk that ended with no loop of calls and under kWorthReads cold reads was of no use: the kind's
+//              next 2, 4, .. 32 occurrences are not walked; a walk that goes wide or finds reads clears it
+// A kind the workers always capture in time never stalls the pass and is never walked; one that stalls the pass is
+// walked from the pass's start the next time; one a walk cannot help is tried again ever more rarely. A kind not
+// seen yet is walked when the pass reaches it, if its gas limit is over the floor. A walk cut short (the pass or a
+// worker got there first) says nothing about the kind.
 //
 // When: at the pass's start for the heaviest transactions still without a capture (their worker's reads are warmed
 // too, so the capture may come in time), and at the pass's arrival for any other it runs itself. A walk ends when
@@ -137,13 +139,16 @@ class NocapAhead {
         std::atomic<uint64_t> walk_ns{0};  //!< its frames' time off the CPU (reads), summed over the workers
         std::atomic<uint32_t> reads{0};    //!< its frames' reads that reached the database
         uint64_t pass_ns{0};               //!< engine thread: what the pass's own run of the transaction took (0: none)
+        bool cut{false};                   // mu_: dropped narrow
     };
     //! adapt: one kind of transaction, as this run has seen it. key 0: empty.
     struct Kind {
         uint64_t key{0};
         uint32_t stall_us{0};
-        uint32_t yield{0};
+        uint8_t backoff{0};    //!< consecutive walks of no use (log2 of the occurrences to skip), <= kMaxBackoff
+        uint8_t skip_left{0};  //!< occurrences still to skip
     };
+    static constexpr uint8_t kMaxBackoff = 5;
     struct Hook;
 
     void loop() noexcept;
@@ -153,9 +158,10 @@ class NocapAhead {
     bool launch(size_t i) noexcept;                  // engine thread: a walk of transaction i; false: none started
     static uint64_t kind_key(const silkworm::Transaction& txn) noexcept;
     uint32_t worth_us() const noexcept { return kWorthReads * lat_us_; }
-    //! engine thread: 1 worth a walk, 0 known and not worth one, -1 not seen yet.
+    //! engine thread: 1 worth a walk, 0 known and not worth one (now), -1 not seen yet.
     int worth(const silkworm::Transaction& txn) const noexcept;
-    void learn(uint64_t key, uint64_t pass_ns, uint64_t walk_ns, uint32_t reads, bool walked) noexcept;
+    //! engine thread. `walk`: 0 none, 1 cut short (no verdict), 2 ended of no use, 3 of use.
+    void learn(uint64_t key, uint64_t pass_ns, uint64_t walk_ns, int walk) noexcept;
     bool eligible_() const noexcept;                 // mu_ held: a frame some worker may take now
     bool take_(Job& job, bool& narrow) noexcept;     // mu_ held
     void release_(Run& run) noexcept;                // mu_ held: drops its queued frames
