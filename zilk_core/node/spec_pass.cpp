@@ -996,12 +996,9 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // --sweep-in-wait: the set-up and the published captures' preparing (RespecRun::sweep_wait)
     // run in the barrier's wait; the sweep's steps at the release apply what was prepared, in the same
     // order and with the same predictions, so the plan is the flag-off one.
-    const bool pbe = plan_begin_early_for(cfg, block.header.number);  // each arm its own draw (valid-line.md: own salt)
     const bool sw = sweep_in_wait_for(cfg, block.header.number);
-    const bool early =
-        respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr && (pbe || sw);
+    const bool early = respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr && sw;
     const bool sw_wait = early && sw;
-    if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) out.plan_begin_early_arm = early && pbe;
     if (cfg.sweep_in_wait || cfg.sweep_in_wait_random) out.sweep_in_wait_arm = sw_wait;
     if (early) {
         const bool map3_async =
@@ -1014,7 +1011,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         respec->set_sweep_in_wait(sw_wait);
         reuse_table->round_two_limit = cfg.respec_wait_limit_us;
         reuse_table->round_two_budget = cfg.respec_wait_budget_us;
-        reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
         respec->plan_begin();
     }
     while (barrier_holds()) {
@@ -1097,8 +1093,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
                 reuse_table->round_two_limit = cfg.respec_wait_limit_us;
                 reuse_table->round_two_budget = cfg.respec_wait_budget_us;
-                reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
-                respec->plan();
+                        respec->plan();
             } else {
                 respec->plan_sweep();
             }

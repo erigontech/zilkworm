@@ -860,7 +860,6 @@ struct RigOptions {
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
     bool respec_late_sweep{false};     //!< Config::respec_late_sweep (the race's plan kept going beside the pass)
     bool respec_late_sweep_random{false};  //!< Config::respec_late_sweep_random (each block draws on/off)
-    uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: never)
     uint8_t respec_rounds{0};           //!< Config::respec_rounds (0: the default 2)
     bool map3_async{false};             //!< Config::map3_async (needs 3 rounds)
     bool fed_defer{false};              //!< Config::fed_defer (needs 3 rounds)
@@ -934,7 +933,6 @@ struct Rig {
         pc.respec = o.respec;
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
-        if (o.respec_claim_grace_us != 0) pc.respec_claim_grace_us = o.respec_claim_grace_us;
         pc.respec_late_sweep = o.respec_late_sweep;
         pc.respec_late_sweep_random = o.respec_late_sweep_random;
         if (o.respec_rounds != 0) pc.respec_rounds = o.respec_rounds;
@@ -2081,13 +2079,6 @@ TEST_CASE("BlockPipeline: --respec-late-sweep and --respec-claim-grace-us beside
     rigs.add("respec_race", {.workers = 4, .reuse = 2, .race = true, .respec = true, .read_probe = true});
     rigs.add("respec_race_late", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_late_sweep = true,
                                   .read_probe = true});
-    rigs.add("respec_race_grace", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_threads = 1,
-                                   .respec_wait_budget_us = 100'000, .respec_claim_grace_us = 30'000,
-                                   .read_probe = true});
-    rigs.add("respec_race_late_grace",
-             {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_threads = 1,
-              .respec_wait_budget_us = 100'000, .respec_late_sweep = true, .respec_claim_grace_us = 30'000,
-              .read_probe = true});
     rigs.add("respec_late_norace", {.workers = 4, .reuse = 2, .respec = true, .respec_late_sweep = true,
                                     .read_probe = true});
     std::vector<evmc::address> senders;
@@ -2296,25 +2287,7 @@ TEST_CASE("arm draws: every arm's coin is even and by the number alone", "[node]
     CHECK(late_sweep_for(c, 5));
     CHECK(late_sweep_for(c, 6));
 
-    // the plan-begin-early draw, by the number alone: even, and not the late sweep's
-    c = BlockPipeline::Config{};
-    c.respec_plan_begin_early_random = true;
-    size_t pbe_cell[2] = {};
-    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
-        const bool pbe = plan_begin_early_for(c, n);
-        CHECK(pbe == plan_begin_early_for(c, n));
-        ++pbe_cell[pbe ? 1 : 0];
-    }
-    for (const size_t k : pbe_cell) {
-        CHECK(k > kBlocks / 2 * 95 / 100);
-        CHECK(k < kBlocks / 2 * 105 / 100);
-    }
-    c.respec_plan_begin_early_random = false;
-    CHECK_FALSE(plan_begin_early_for(c, 5));
-    c.respec_plan_begin_early = true;
-    CHECK(plan_begin_early_for(c, 5));
-    CHECK(plan_begin_early_for(c, 6));
-    // the job gas's draw, by the number alone: even, and independent of the late sweep's
+    // the job gas's draw    // the job gas's draw, by the number alone: even, and independent of the late sweep's
     c = BlockPipeline::Config{};
     c.respec_late_sweep_random = true;
     c.respec_job_gas_random = true;
@@ -2366,7 +2339,6 @@ TEST_CASE("sweep_in_wait_arm: its own coin -- about half the blocks, independent
     };
     const Other others[] = {
         {"late_sweep", late_sweep_arm},
-        {"plan_begin_early", plan_begin_early_arm},
         {"map3_async", map3_async_arm},
         {"fed_defer", fed_defer_arm},
         {"nocap_ahead", nocap_ahead_arm},

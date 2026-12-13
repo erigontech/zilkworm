@@ -300,6 +300,28 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--hot-warm-prune-s", "0", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
     {"--hot-warm-prune-mode", "cold", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
     {"--hot-warm-persist", "", nullptr, "the hot-contract warmer is removed (--hot-warm)", "c5290e39"},
+    {"--prewake", "off", nullptr,
+     "waking the idle per-block threads at a newPayload request's first bytes lost +2.73 ms on the read leg (12-11) and is removed"},
+    {"--engine-pin-first-byte", "off", nullptr,
+     "pinning the HTTP worker to the engine's CPU at the request's first body byte ended its arm 12-11 with no verdict and is removed"},
+    {"--walker-never", "off", nullptr,
+     "the walker over the never-queued transactions measured no win on node A or B (12-12) and is removed"},
+    {"--overcap-chains", "off", nullptr,
+     "admitting a sender chain whose declared gas is over the cap lost +3.4% on node A and +12.8% on node B and is removed"},
+    {"--pool-senders", "off", nullptr,
+     "taking the txpool's recovered senders in the front pass measured no gain at 900 blocks per arm and is removed"},
+    {"--respec-plan-begin-early", "off", nullptr,
+     "making the re-speculation's plan set-up in the barrier wait measured no gain at 900 blocks per arm and is removed"},
+    {"--respec-claim-grace-us", "0", nullptr,
+     "no run ever set a claim grace: the serial pass takes a queued second capture at once, as it always did"},
+    {"--payload-sax", "off", nullptr,
+     "the single-pass payload parse saved nothing (the lexer is the cost) and is removed"},
+    {"--exec-start-cap-ms", "0", nullptr,
+     "the cap's unit is microseconds now: --exec-start-cap-us carries it"},
+    {"--exec-start-cap-us-choices", "", nullptr,
+     "a drawn cap lost +2.60 ms at 1000 and was flat at 1500-2000; the cap learner replaces it (--exec-start-cap adapt)"},
+    {"--io-width-choices", "", nullptr,
+     "the drawn io width had no verdict on node A and was worse on node B, and is removed"},
     {"--ser-trace", "*", nullptr,
      "the serial-pass trace was a diagnostic only (never in a node's command) and is removed"},
     {"--warm-join-meter", "on,off", nullptr,
@@ -1220,13 +1242,9 @@ int main(int argc, char** argv) {
     unsigned respec_threads = node_defaults::kRespecThreads;
     bool respec_threads_given = false;
     unsigned respec_wait_us = node_defaults::kRespecWaitUs;
-    uint32_t respec_claim_grace_us = 0;  // --respec-claim-grace-us: the grace a queued second capture gets (0: never)
-    bool respec_claim_grace_us_given = false;
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
-    bool respec_plan_begin_early = false, respec_plan_begin_early_random = false,  // --respec-plan-begin-early
-        respec_plan_begin_early_given = false;
     bool sweep_in_wait = node_defaults::kSweepInWait, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
     bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
@@ -1774,10 +1792,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_threads_given = true;
         }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
-        else if (a == "--respec-claim-grace-us") {
-            if (!num("--respec-claim-grace-us", respec_claim_grace_us, 0, 1000000)) return 2;
-            respec_claim_grace_us_given = true;
-        }
         else if (a == "--read-memo") {
             const auto k = parse_knob(next("--read-memo"), true);
             if (!k) { std::fprintf(stderr, "--read-memo: on, off or random\n"); return 2; }
@@ -1791,14 +1805,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_late_sweep = *k == Knob::On;
             respec_late_sweep_random = *k == Knob::Random;
             respec_late_sweep_given = true;
-        }
-        else if (a == "--respec-plan-begin-early") {
-            const std::string v = next("--respec-plan-begin-early");
-            const auto k = parse_knob(v, true);
-            if (!k) { std::fprintf(stderr, "--respec-plan-begin-early: on, off or random\n"); return 2; }
-            respec_plan_begin_early = *k == Knob::On;
-            respec_plan_begin_early_random = *k == Knob::Random;
-            respec_plan_begin_early_given = true;
         }
         else if (a == "--sweep-in-wait") {
             const std::string v = next("--sweep-in-wait");
@@ -2236,7 +2242,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
-         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
+         respec_late_sweep_given || map3_async_given ||
          fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
         warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
              "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
@@ -2256,9 +2262,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
              "worker, so every capture it can have is published, and a sweep kept going would find nothing "
              "to revisit");
-    }
-    if (respec_plan_begin_early_given && (respec_plan_begin_early || respec_plan_begin_early_random) && !respec_active) {
-        warn("--respec-plan-begin-early has no effect without the re-speculation (--respec on)");
     }
     if (sweep_in_wait_given && (sweep_in_wait || sweep_in_wait_random) && !respec_active) {
         warn("--sweep-in-wait has no effect without the re-speculation (--respec on)");
@@ -2462,9 +2465,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
-    pc.respec_claim_grace_us = respec_claim_grace_us;
-    pc.respec_plan_begin_early = respec_plan_begin_early;
-    pc.respec_plan_begin_early_random = respec_plan_begin_early_random;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.sweep_in_wait = sweep_in_wait;
@@ -2651,7 +2651,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
-        pr("respec_plan_begin_early", pc.respec_plan_begin_early + 2 * pc.respec_plan_begin_early_random);
         pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
