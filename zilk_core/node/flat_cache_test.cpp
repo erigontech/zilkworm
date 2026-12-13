@@ -5477,8 +5477,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_unmodelled", "respec_gas_out", "respec_gas_in", "respec_heavy",
                                           "respec_stop_us",
                                           "respec_map_us",   "respec_begin_us",  "respec_wait_us",   "respec_check_us",
-                                          "respec_grace_n",
-                                          "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
+                                          "respec_late_txs",
                                           "respec_late_queued", "respec_late_us",
                                           "respec_sw", "respec_sw_pred_us", "respec_sw_add_us", "respec_sw_deps_us",
                                           "respec_sw_jobs_us"};
