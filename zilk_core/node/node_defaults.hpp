@@ -39,7 +39,6 @@ inline constexpr bool kPrecompileCache = true;
 inline constexpr bool kSweepInWait = true;
 inline constexpr bool kPassAhead = true;
 inline constexpr uint32_t kPoolWarmMaxAge = 16;
-inline constexpr bool kCoalesceMeter = true;
 inline constexpr bool kSweepMeter = true;
 inline constexpr uint32_t kPoolWarmDump = 10;
 // Node options outside Config (the store and the caches).
@@ -117,7 +116,6 @@ inline void apply(BlockPipeline::Config& pc) noexcept {
     pc.pass_ahead = kPassAhead;
     pc.pool_warm_max_age = kPoolWarmMaxAge;
     pc.pool_warm_dump = kPoolWarmDump;
-    pc.coalesce_meter = kCoalesceMeter;
     pc.sweep_meter = kSweepMeter;
 }
 

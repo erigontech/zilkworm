@@ -308,6 +308,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the never-queued row's plan reason and lead were a step-0 study and are removed"},
     {"--read-meter", "off", nullptr,
      "the device inflight sample was a step-0 study and is removed"},
+    {"--coalesce-meter", "off", nullptr,
+     "the write-coalescing meter cost 0.15 ms and 10-20 MB a block on the commit thread for a question the "
+     "batch-commit work answered, and is removed"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -1003,14 +1006,6 @@ void usage() {
         "                         --front-overlap on (the default) a newPayload's\n"
         "                         senders come from the front pass, so on turns the\n"
         "                         default --front-overlap off\n"
-        "  --coalesce-meter <on|off>\n"
-        "                         meter, for every block that lands, how many of its\n"
-        "                         trie-node, account and slot row writes the 8 and the 32\n"
-        "                         blocks before it also made (what a node that commits\n"
-        "                         every K blocks would not write), and print it as\n"
-        "                         \"coalesce\" on the next VALID line. Runs on the commit\n"
-        "                         thread: about 1 ms and 10-20 MB, which the next block\n"
-        "                         waits for when blocks come back to back (default on)\n"
         "  --serial-meter <on|off>\n"
         "                         meter the serial pass of a block that has captures\n"
         "                         (--reuse-speculation shadow or on): the time of its\n"
@@ -1022,7 +1017,7 @@ void usage() {
         "  --log-detail <on|off>  how much of the VALID line to print: on (the\n"
         "                         default), the full line -- the per-mechanism meters\n"
         "                         the analysis reads (us.parts with its ser_*, respec_*\n"
-        "                         and commit_*, coalesce, shared_load, db, and the\n"
+        "                         and commit_*, shared_load, db, and the\n"
         "                         rest; docs/host-exec/valid-line.md lists them member\n"
         "                         by member); off, the short line -- verdict, block,\n"
         "                         arrival/exec, gas, witness bytes, txs, the cache\n"
@@ -1238,7 +1233,7 @@ void usage() {
         "\n"
         "Flags not listed with a default keep their old one: --engine-cpu\n"
         "(machine-specific), --cache-persist (a path), --shared-code-cache,\n"
-        "--coalesce-meter (owner decision pending), --prefetch-skip-warmed (pending\n"
+        "--prefetch-skip-warmed (pending\n"
         "measurement) and the store-layout flags\n"
         "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes,\n"
         "--verify-stub-reads).\n"
@@ -1394,7 +1389,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // one replied VALID. 0 = no periodic sync (today's behaviour without the flag).
     uint32_t mdbx_sync_every = node_defaults::kMdbxSyncEvery;
     bool sync_commit = false;
-    bool coalesce_meter = node_defaults::kCoalesceMeter;
     bool sender_batch_hash = false;  // --sender-batch-hash: unmeasured at block level, off by default
     bool no_reaper = false;
     bool serial_meter = true;
@@ -1667,12 +1661,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--cache-owner-cap") {
             if (!num("--cache-owner-cap", cache_owner_cap_pct, 0, 80)) return 2;
-        }
-        else if (a == "--coalesce-meter") {
-            const std::string v = next("--coalesce-meter");
-            if (v == "on") coalesce_meter = true;
-            else if (v == "off") coalesce_meter = false;
-            else { std::fprintf(stderr, "--coalesce-meter: on or off\n"); return 2; }
         }
         else if (a == "--sender-batch-hash") {
             const std::string v = next("--sender-batch-hash");
@@ -2747,7 +2735,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.pool_warm_max_age = pool_warm_max_age;
     pc.mem_pressure_adapt = mem_pressure_adapt;
     pc.async_commit = !sync_commit;
-    pc.coalesce_meter = coalesce_meter;
     pc.sender_batch_hash = sender_batch_hash;
     pc.reap_teardown = !no_reaper;
     pc.serial_meter = serial_meter;
@@ -2843,7 +2830,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
-        pr("coalesce_meter", pc.coalesce_meter);
         pr("serial_meter", pc.serial_meter);
         pr("p4_double_read", pc.p4_double_read);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
