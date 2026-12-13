@@ -7,7 +7,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <string_view>
 
@@ -20,41 +22,62 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     return z ^ (z >> 31);
 }
 
-inline constexpr uint64_t kLateSweepSalt = 0xa5a5c3c3f0f01234ull;
-inline constexpr uint64_t kPayloadScanSalt = 0x5bd1e9955bd1e995ull;
-inline constexpr uint64_t kSerialRaceSalt = 0x3c6ef372fe94f82bull;
-inline constexpr uint64_t kNoteAfterSalt = 0x7d4c91ba2f6e8a53ull;
-inline constexpr uint64_t kMap3AsyncSalt = 0x7f4a7c159e3779b9ull;
-inline constexpr uint64_t kFedDeferSalt = 0x2545f4914f6cdd1dull;
-inline constexpr uint64_t kFixedOffSalt = 0x9fb21c651e98df25ull;
-inline constexpr uint64_t kJobGasSalt = 0x2d358dccaa6c78a5ull;
-inline constexpr uint64_t kFoldPartsSalt = 0x9b05688c2b3e6c1full;
-inline constexpr uint64_t kFoldWarmSalt = 0x3f84d5b5b5470917ull;
-inline constexpr uint64_t kRebaseAcctSalt = 0x2f8a3d5c14e9b067ull;
-inline constexpr uint64_t kCertainSalt = 0x4b7a70e9b5b32944ull;
-inline constexpr uint64_t kScoutSalt = 0x61c8864680b583ebull;
-inline constexpr uint64_t kScoutBudgetSalt = 0x2545f4914f6cd917ull;
-inline constexpr uint64_t kCodeReadaheadSalt = 0x6c6f3b1d9a0e4f27ull;
-inline constexpr uint64_t kOvercapChainsSalt = 0x51ed270b9c4f8a63ull;
-inline constexpr uint64_t kWarmYieldSalt = 0x1b8735931b873593ull;
-inline constexpr uint64_t kChainWarmSalt = 0x2f4a7c15d3e9b861ull;
-inline constexpr uint64_t kWarmReadsSalt = 0x4f1bbcd6c0e7a2d3ull;
-inline constexpr uint64_t kExtentPrefaultSalt = 0x7e2a91c4b3d6508full;
-inline constexpr uint64_t kReadMemoSalt = 0x3a8f05c5d1b7e94dull;
-inline constexpr uint64_t kLoopCodeRefSalt = 0x58cb4e2d7f109a61ull;
-inline constexpr uint64_t kPrewakeSalt = 0x27d4eb2f165667c5ull;
-inline constexpr uint64_t kExecStartCapSalt = 0x6a09e667f3bcc909ull;
-inline constexpr uint64_t kPinFirstByteSalt = 0x68e31da43b9d5f1ull;
-inline constexpr uint64_t kPassAheadSalt = 0x1d8e4e27c47d124full;
-inline constexpr uint64_t kWalkerNeverSalt = 0x5be0cd19137e2179ull;
-inline constexpr uint64_t kPoolSendersSalt = 0x6b1f9d2c47e8a305ull;
-inline constexpr uint64_t kPlanBeginEarlySalt = 0x1d8e5a9b3c72f046ull;
-inline constexpr uint64_t kIoWidthSalt = 0x7b1e5f3a9c2d4806ull;
-inline constexpr uint64_t kWarmSnapIoSalt = 0x3c9a1f7be2d86401ull;
-inline constexpr uint64_t kNocapAheadSalt = 0x6a09e667f3bcc908ull;
-inline constexpr uint64_t kNocapAdaptSalt = 0x3c6ef372fe94f82bull;
-inline constexpr uint64_t kPrecompileCacheSalt = 0x0b5f3e8d2c71a649ull;
-inline constexpr uint64_t kSweepInWaitSalt = 0x3f2c9a71d4e6058bull;
+//! Every arm's salt, in one list: a salt added anywhere else escapes the check below that no two are equal
+//! (two arms on one salt draw the same coin for every block: 12-13, nocap-adapt = serial-race).
+#define Z6M_ARM_SALTS(X) \
+    X(kLateSweepSalt, 0xa5a5c3c3f0f01234ull) \
+    X(kPayloadScanSalt, 0x5bd1e9955bd1e995ull) \
+    X(kSerialRaceSalt, 0x3c6ef372fe94f82bull) \
+    X(kNoteAfterSalt, 0x7d4c91ba2f6e8a53ull) \
+    X(kMap3AsyncSalt, 0x7f4a7c159e3779b9ull) \
+    X(kFedDeferSalt, 0x2545f4914f6cdd1dull) \
+    X(kFixedOffSalt, 0x9fb21c651e98df25ull) \
+    X(kJobGasSalt, 0x2d358dccaa6c78a5ull) \
+    X(kFoldPartsSalt, 0x9b05688c2b3e6c1full) \
+    X(kFoldWarmSalt, 0x3f84d5b5b5470917ull) \
+    X(kRebaseAcctSalt, 0x2f8a3d5c14e9b067ull) \
+    X(kCertainSalt, 0x4b7a70e9b5b32944ull) \
+    X(kScoutSalt, 0x61c8864680b583ebull) \
+    X(kScoutBudgetSalt, 0x2545f4914f6cd917ull) \
+    X(kCodeReadaheadSalt, 0x6c6f3b1d9a0e4f27ull) \
+    X(kOvercapChainsSalt, 0x51ed270b9c4f8a63ull) \
+    X(kWarmYieldSalt, 0x1b8735931b873593ull) \
+    X(kChainWarmSalt, 0x2f4a7c15d3e9b861ull) \
+    X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
+    X(kExtentPrefaultSalt, 0x7e2a91c4b3d6508full) \
+    X(kReadMemoSalt, 0x3a8f05c5d1b7e94dull) \
+    X(kLoopCodeRefSalt, 0x58cb4e2d7f109a61ull) \
+    X(kPrewakeSalt, 0x27d4eb2f165667c5ull) \
+    X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
+    X(kPinFirstByteSalt, 0x68e31da43b9d5f1ull) \
+    X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
+    X(kWalkerNeverSalt, 0x5be0cd19137e2179ull) \
+    X(kPoolSendersSalt, 0x6b1f9d2c47e8a305ull) \
+    X(kPlanBeginEarlySalt, 0x1d8e5a9b3c72f046ull) \
+    X(kIoWidthSalt, 0x7b1e5f3a9c2d4806ull) \
+    X(kWarmSnapIoSalt, 0x3c9a1f7be2d86401ull) \
+    X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
+    X(kNocapAdaptSalt, 0x23628798d5272083ull) \
+    X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
+    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
+#define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
+Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
+#undef Z6M_ARM_SALT_DEF
+namespace arm_draw_detail {
+#define Z6M_ARM_SALT_VAL(name, value) value,
+inline constexpr uint64_t kSalts[] = {Z6M_ARM_SALTS(Z6M_ARM_SALT_VAL)};
+#undef Z6M_ARM_SALT_VAL
+constexpr bool salts_distinct() noexcept {
+    for (size_t i = 0; i < std::size(kSalts); ++i) {
+        for (size_t j = i + 1; j < std::size(kSalts); ++j) {
+            if (kSalts[i] == kSalts[j]) return false;
+        }
+    }
+    return true;
+}
+}  // namespace arm_draw_detail
+static_assert(arm_draw_detail::salts_distinct(), "two arms share a salt");
+#undef Z6M_ARM_SALTS
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }

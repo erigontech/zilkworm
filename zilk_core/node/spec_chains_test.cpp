@@ -4514,3 +4514,20 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt random: drawn by the block number 
     CHECK(off_early > 0);
     CHECK(differ > 0);  // its own coin
 }
+
+TEST_CASE("arm draws: the nocap-adapt coin is its own: half the blocks differ from the serial-race, nocap-ahead and "
+          "pass-ahead coins",
+          "[node][arms][nocap-ahead]") {
+    unsigned race = 0, ahead = 0, pass = 0, on = 0;
+    constexpr uint64_t kN = 4096;
+    for (uint64_t n = 26'000'000; n < 26'000'000 + kN; ++n) {
+        on += nocap_adapt_arm(n);
+        race += nocap_adapt_arm(n) == serial_race_arm(n);
+        ahead += nocap_adapt_arm(n) == nocap_ahead_arm(n);
+        pass += nocap_adapt_arm(n) == pass_ahead_arm(n);
+    }
+    for (const unsigned same : {on, race, ahead, pass}) {
+        CHECK(same > kN * 45 / 100);
+        CHECK(same < kN * 55 / 100);
+    }
+}
