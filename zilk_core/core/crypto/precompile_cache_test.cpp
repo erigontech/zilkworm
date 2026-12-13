@@ -1,8 +1,10 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -121,5 +123,32 @@ TEST_CASE("precompile cache: FIFO bound", "[precompile_cache]") {
     std::array<uint8_t, pcache::kMaxInput + 1> big{};
     pcache::store(9, 0, 64, big.data(), big.size(), out, 4, 0);
     CHECK_FALSE(pcache::lookup(9, 0, 64, big.data(), big.size(), 1, got, &n, &status));
+    pcache::clear();
+}
+
+TEST_CASE("precompile cache: concurrent callers agree", "[precompile_cache]") {
+    pcache::clear();
+    pcache::set_min_gas(0);
+    std::vector<std::array<uint8_t, 213>> ins;
+    std::vector<Call> refs;
+    for (uint8_t k = 0; k < 4; ++k) {
+        ins.push_back(blake_input(60'000, 1, k));
+        refs.push_back(call(9, ins.back().data(), ins.back().size(), 100'000));
+    }
+    pcache::set_min_gas(50'000);
+    std::atomic<unsigned> bad{0};
+    std::vector<std::thread> ts;
+    for (unsigned t = 0; t < 8; ++t) {
+        ts.emplace_back([&, t] {
+            for (unsigned i = 0; i < 40; ++i) {
+                const auto k = (t + i) % ins.size();
+                if (!same(call(9, ins[k].data(), ins[k].size(), 100'000), refs[k])) bad.fetch_add(1);
+            }
+        });
+    }
+    for (auto& th : ts) th.join();
+    CHECK(bad.load() == 0);
+    CHECK(pcache::stats().hits > 0);
+    pcache::set_min_gas(0);
     pcache::clear();
 }
