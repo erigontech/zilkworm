@@ -4803,7 +4803,7 @@ TEST_CASE("Respec: what the second round does to the serial pass of a mainnet-sh
         for (size_t k = 0; k < kVariants; ++k) {
             const size_t vi = (k + rep) % kVariants;
             const auto& var = variants[vi];
-            const auto table = table_of(caps, Mode::kApply, true, true);
+            const auto table = table_of(caps, Mode::kApply, true);
             table->round_two_limit = env_u("RESPEC_BENCH_WAIT_US", 1000);
             table->round_two_budget = var.budget_us != 0 ? var.budget_us : env_u("RESPEC_BENCH_BUDGET_US", 6000);
             table->claim_grace_us = var.grace_us;

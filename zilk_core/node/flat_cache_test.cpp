@@ -3174,8 +3174,7 @@ struct TxPair {
            uint8_t respec_rounds = 2, uint8_t witness_defer = 0,
            const std::function<void(BlockPipeline::Config&)>& tune_cached = {})
         : plain{"tx_plain", 0, with_pool, /*node_cache=*/false, 0, /*respec=*/false, 2, 0,
-                 BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false,
-                 }),
+                 BlockPipeline::Config{}.parallel_account_fold, 2, 0, /*root_writes_only=*/false},
           cached{"tx_cached", flat_bytes, with_pool, /*node_cache=*/true, cached_fallback_every,
                  respec, reuse_mode, respec_delay_us, acct_fold, respec_rounds, witness_defer,
                  /*root_writes_only=*/false, tune_cached} {
