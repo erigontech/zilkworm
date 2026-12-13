@@ -858,9 +858,9 @@ struct RigOptions {
     bool respec{false};  //!< Config::respec; its threads default to Config's
     unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
-    uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: never)
     bool respec_late_sweep{false};     //!< Config::respec_late_sweep (the race's plan kept going beside the pass)
     bool respec_late_sweep_random{false};  //!< Config::respec_late_sweep_random (each block draws on/off)
+    uint32_t respec_claim_grace_us{0};  //!< Config::respec_claim_grace_us (0: never)
     uint8_t respec_rounds{0};           //!< Config::respec_rounds (0: the default 2)
     bool map3_async{false};             //!< Config::map3_async (needs 3 rounds)
     bool fed_defer{false};              //!< Config::fed_defer (needs 3 rounds)
