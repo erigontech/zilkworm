@@ -124,8 +124,6 @@ struct Outcome {
         uint32_t nocap_ahead_wide{0}, nocap_ahead_cut{0};
         //! --nocap-ahead-adapt: uncaptured txs of a kind known not to be worth a walk; the walkers' read latency (EWMA, us).
         uint32_t nocap_ahead_skip{0}, nocap_ahead_lat_us{0};
-        //! --pool-senders: the senders the pool gave the front pass, and the 1/64 recomputes that disagreed (0 expected).
-        uint32_t pool_sender_hits{0}, pool_sender_bad{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
         uint32_t spec_t50_us{0}, spec_t90_us{0};
         //! What the pass had to work through, its tail, the misses and the race's waits
@@ -568,8 +566,6 @@ struct Outcome {
     //! The block's --precompile-cache arm when the flag is on or random; unset otherwise.
     std::optional<bool> pcache_arm;
     std::optional<bool> sweep_in_wait_arm;  //!< --sweep-in-wait off|on|random: 1 = the block's captures were prepared in the wait
-    //! The block's --pool-senders arm when the flag is on or random and a front pass ran; unset otherwise.
-    std::optional<bool> pool_senders_arm;
     //! The block's --respec-plan-begin-early arm when the flag is on or random; unset otherwise. 1: the plan's
     //! set-up ran in the spec barrier's wait.
     std::optional<bool> plan_begin_early_arm;

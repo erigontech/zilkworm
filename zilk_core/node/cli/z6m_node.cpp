@@ -308,6 +308,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the walker over the never-queued transactions measured no win on node A or B (12-12) and is removed"},
     {"--overcap-chains", "off", nullptr,
      "admitting a sender chain whose declared gas is over the cap lost +3.4% on node A and +12.8% on node B and is removed"},
+    {"--pool-senders", "off", nullptr,
+     "taking the txpool's recovered senders in the front pass measured no gain at 900 blocks per arm and is removed"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -1122,14 +1124,6 @@ void usage() {
         "                         (default 1000000)\n"
         "  --chain-warm-chain-gas <n>\n"
         "                         ...and its gas limits sum >= n (default 8000000)\n"
-        "  --pool-senders <on|off|random>\n"
-        "                         with --front-overlap, a block transaction the txpool\n"
-        "                         already holds takes the sender the pool recovered when\n"
-        "                         it admitted it instead of recovering the signature again\n"
-        "                         (the hash is keccak of the transaction's own bytes, so a\n"
-        "                         held hash is the same signed bytes and the same sender).\n"
-        "                         Default off; random per block, VALID line pool_senders 0/1,\n"
-        "                         us.pool_sender_hits/pool_sender_bad\n"
         "  --absent-filter <off|on|verify>\n"
         "                         a bloom filter over the store's flat keys: a\n"
         "                         flat-cache miss it answers absent skips the mdbx\n"
@@ -1399,7 +1393,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool precompile_cache = node_defaults::kPrecompileCache, precompile_cache_random = false;  // --precompile-cache
     uint64_t precompile_cache_min_gas = 50'000;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
-    bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
     uint64_t absent_build_pressure = AbsentPacer::kPressurePerSec;  // --absent-build-pressure
     std::string warm_record;  // --warm-record <dir>; empty = off
@@ -1778,13 +1771,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--chain-warm-chain-gas") {
             if (!num("--chain-warm-chain-gas", chain_warm_chain_gas, 0, kAnyValue)) return 2;
-        }
-        else if (a == "--pool-senders") {
-            const auto k = parse_knob(next("--pool-senders"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--pool-senders: on, off or random\n"); return 2; }
-            pool_senders = *k == Knob::On;
-            pool_senders_random = *k == Knob::Random;
-            pool_senders_given = true;
         }
         else if (a == "--absent-filter") {
             const std::string v = next("--absent-filter");
@@ -2537,9 +2523,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (p4_certain_given && (p4_certain || p4_certain_random) && !front_overlap) {
         warn("--p4-certain has no effect without --front-overlap");
     }
-    if (pool_senders_given && (pool_senders || pool_senders_random) && !front_overlap) {
-        warn("--pool-senders has no effect without --front-overlap");
-    }
     if (catchup_commit_batch == 0) {
         // The point of the mode is a store nothing touches. A range apply or a
         // per-block catch-up would write it behind the pipeline's back -- the
@@ -2767,8 +2750,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.nocap_ahead_adapt_random = nocap_ahead_adapt_random;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
-    pc.pool_senders = pool_senders;
-    pc.pool_senders_random = pool_senders_random;
     pc.warm_reads_late = warm_reads_late;
     pc.warm_reads_random = warm_reads_random;
     pc.absent_filter = absent_filter;
@@ -2831,7 +2812,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
         pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
-        pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("coalesce_meter", pc.coalesce_meter);
         pr("never_meter", pc.never_meter);
         pr("serial_meter", pc.serial_meter);

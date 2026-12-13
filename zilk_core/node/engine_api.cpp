@@ -1574,8 +1574,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (job.out.sweep_in_wait_arm ? ",\"sweep_in_wait\":" +
                                                              std::to_string(*job.out.sweep_in_wait_arm ? 1 : 0)
                                                        : std::string{}) +
-                                (job.out.pool_senders_arm ? ",\"pool_senders\":" + std::to_string(*job.out.pool_senders_arm ? 1 : 0)
-                                                         : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
                                                         : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
@@ -1813,10 +1811,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"pcache_hit_gas\":" + std::to_string(job.out.us.pcache_hit_gas) +
                                            ",\"pcache_stores\":" + std::to_string(job.out.us.pcache_stores)
                                      : std::string{}) +
-                                // --pool-senders: the senders the pool gave the front pass, and the
-                                // 1/64 recomputes that disagreed (a wrong sender never stands).
-                                ",\"pool_sender_hits\":" + std::to_string(job.out.us.pool_sender_hits) +
-                                ",\"pool_sender_bad\":" + std::to_string(job.out.us.pool_sender_bad) +
                                 ",\"spec_t50_us\":" + std::to_string(job.out.us.spec_t50_us) +
                                 ",\"spec_t90_us\":" + std::to_string(job.out.us.spec_t90_us) +
                                 // What the pass had to work through, its tail, and the misses.
