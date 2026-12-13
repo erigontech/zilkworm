@@ -1091,6 +1091,14 @@ void usage() {
         "                         its threads (default 16; nice 19, off --engine-cpu)\n"
         "  --nocap-ahead-min-gas <n>\n"
         "                         only a transaction that declares >= n gas (default 1000000)\n"
+        "  --precompile-cache <on|off|random>\n"
+        "                         a precompile call priced >= --precompile-cache-min-gas is\n"
+        "                         answered from a process-wide cache keyed by its exact input\n"
+        "                         (4096 entries, FIFO); off on a block's re-run. Default off;\n"
+        "                         random per block, VALID line pcache 0/1, us.parts\n"
+        "                         pcache_hits/hit_gas/stores\n"
+        "  --precompile-cache-min-gas <n>\n"
+        "                         its price floor, n >= 1 (default 50000)\n"
         "  --chain-warm-min-gas <n>\n"
         "                         a chain qualifies when each later tx declares >= n gas\n"
         "                         (default 1000000)\n"
@@ -1368,6 +1376,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     bool nocap_ahead = false, nocap_ahead_random = false;  // --nocap-ahead
     uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000;
+    bool precompile_cache = false, precompile_cache_random = false;  // --precompile-cache
+    uint64_t precompile_cache_min_gas = 50'000;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     bool pool_senders = false, pool_senders_random = false, pool_senders_given = false;  // --pool-senders
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
@@ -1723,6 +1733,15 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--nocap-ahead-min-gas") {
             if (!num("--nocap-ahead-min-gas", nocap_ahead_min_gas, 0, kAnyValue)) return 2;
+        }
+        else if (a == "--precompile-cache") {
+            const auto k = parse_knob(next("--precompile-cache"), /*allow_random=*/true);
+            if (!k) { std::fprintf(stderr, "--precompile-cache: on, off or random\n"); return 2; }
+            precompile_cache = *k == Knob::On;
+            precompile_cache_random = *k == Knob::Random;
+        }
+        else if (a == "--precompile-cache-min-gas") {
+            if (!num("--precompile-cache-min-gas", precompile_cache_min_gas, 1, kAnyValue)) return 2;
         }
         else if (a == "--chain-warm-min-gas") {
             if (!num("--chain-warm-min-gas", chain_warm_min_gas, 0, kAnyValue)) return 2;
@@ -2679,6 +2698,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.nocap_ahead_random = nocap_ahead_random;
     pc.nocap_ahead_threads = static_cast<unsigned>(nocap_ahead_threads);
     pc.nocap_ahead_min_gas = nocap_ahead_min_gas;
+    pc.precompile_cache = precompile_cache;
+    pc.precompile_cache_random = precompile_cache_random;
+    pc.precompile_cache_min_gas = precompile_cache_min_gas;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.pool_senders = pool_senders;
@@ -2738,6 +2760,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
         pr("chain_warm", pc.chain_warm + 2 * pc.chain_warm_random);
         pr("nocap_ahead", pc.nocap_ahead + 2 * pc.nocap_ahead_random);
+        pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
+        pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
         pr("pool_senders", pc.pool_senders + 2 * pc.pool_senders_random);
         pr("coalesce_meter", pc.coalesce_meter);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);

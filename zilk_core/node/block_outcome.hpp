@@ -120,6 +120,8 @@ struct Outcome {
         uint32_t nocap_ahead_reads{0}, nocap_ahead_us{0};
         //! --nocap-ahead: the workers' CPU inside walks (us), and what the pass's end waited for them (us).
         uint32_t nocap_ahead_cpu_us{0}, nocap_ahead_stop_us{0};
+        //! --precompile-cache: calls answered from the cache, their gas, results stored.
+        uint32_t pcache_hits{0}, pcache_hit_gas{0}, pcache_stores{0};
         //! --pool-senders: the senders the pool gave the front pass, and the 1/64 recomputes that disagreed (0 expected).
         uint32_t pool_sender_hits{0}, pool_sender_bad{0};
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
@@ -544,6 +546,8 @@ struct Outcome {
     std::optional<bool> chain_warm_arm;
     //! The block's --nocap-ahead arm when the flag is on or random and the block has a reuse table; unset otherwise.
     std::optional<bool> nocap_ahead_arm;
+    //! The block's --precompile-cache arm when the flag is on or random; unset otherwise.
+    std::optional<bool> pcache_arm;
     //! The block's --pool-senders arm when the flag is on or random and a front pass ran; unset otherwise.
     std::optional<bool> pool_senders_arm;
     //! The block's --respec-plan-begin-early arm when the flag is on or random; unset otherwise. 1: the plan's

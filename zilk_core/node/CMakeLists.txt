@@ -14,7 +14,7 @@ silkworm_library(
   zilk_node
   PUBLIC silkworm_core silkworm_dev mdbx-static
 )
-target_link_libraries(zilk_node PRIVATE zilk_host_cpu)
+target_link_libraries(zilk_node PRIVATE zilk_host_cpu zilk_precompile_cache)
 
 target_compile_definitions(zilk_node PUBLIC HOST_EXEC)
 # SYSTEM: mdbx.h trips the project's -Werror=sign-conversion. zilk_core/ is added

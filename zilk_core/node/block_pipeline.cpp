@@ -28,6 +28,7 @@
 #endif
 
 #include <zilk_core/core/common/util.hpp>
+#include <zilk_core/core/crypto/precompile_cache.hpp>
 
 #include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/processor.hpp>
@@ -1728,6 +1729,13 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // kind of wrong answer, so a block that got one gets a re-run from the database.
     AbsenceFilter* const absent_filter = db_.absent_filter().get();
     const uint64_t absent0 = absent_filter != nullptr ? absent_filter->counters().absent : 0;
+    // --precompile-cache: the block's arm, never on a re-run; the block's share of the counters is the difference.
+    if (cfg_.precompile_cache || cfg_.precompile_cache_random) {
+        const bool on = (cfg_.precompile_cache || precompile_cache_arm(block.header.number)) && !no_reuse_once_;
+        out.pcache_arm = on;
+        silkworm::precompile_cache::set_min_gas(on ? cfg_.precompile_cache_min_gas : 0);
+    }
+    const auto pcache0 = silkworm::precompile_cache::stats();
     struct TotalUs {
         Outcome& o;
         clock::time_point t0;
@@ -2679,7 +2687,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // taken for the cache's until a run from the database says otherwise.
         auto flat_served = [&] {
             return (flat_cache_.enabled() && !no_reuse_once_ && flat_cache_.stats().hits() > flat0.hits()) ||
-                   backend.read_stats().memo_hits > 0;
+                   backend.read_stats().memo_hits > 0 ||
+                   (out.pcache_arm.value_or(false) && silkworm::precompile_cache::stats().hits > pcache0.hits);
         };
         // The filter answered "absent" for this block: the re-run must read the store past it.
         auto absent_served = [&] {
@@ -3695,6 +3704,12 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const auto t_released = clock::now();
 
         const uint64_t number = block.header.number;
+        if (out.pcache_arm) {
+            const auto pc = silkworm::precompile_cache::stats();
+            out.us.pcache_hits = static_cast<uint32_t>(std::min<uint64_t>(pc.hits - pcache0.hits, UINT32_MAX));
+            out.us.pcache_hit_gas = static_cast<uint32_t>(std::min<uint64_t>(pc.hit_gas - pcache0.hit_gas, UINT32_MAX));
+            out.us.pcache_stores = static_cast<uint32_t>(std::min<uint64_t>(pc.stores - pcache0.stores, UINT32_MAX));
+        }
         if (flat_cache_.enabled()) {
             // One line per block beside the VALID line (same block number), so the cache's
             // answers can be read against the reads the block still made (the "db" figures
