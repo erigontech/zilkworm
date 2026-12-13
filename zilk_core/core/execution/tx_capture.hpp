@@ -903,7 +903,6 @@ class ReuseTable {
         if (s == kR2Published) return &caps2_[i];
         if (s == kR2Queued) {
             if (s == kR2Queued) {
-                uint8_t q = kR2Predicted | kR2Queued;            if (s == kR2Queued) {
                 uint8_t q = kR2Predicted | kR2Queued;
                 const uint8_t to = static_cast<uint8_t>(kR2Predicted | (on_executed ? kR2Stolen : kR2Skipped));
                 if (r2_[i].compare_exchange_strong(q, to, std::memory_order_acq_rel)) ++stats.r2_stolen;
