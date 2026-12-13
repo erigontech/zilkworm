@@ -288,7 +288,7 @@ void SpecPass::worker(unsigned t) {
         try {
             auto rt = overlay ? db.begin_read_overlay() : db.begin_read();
             if (!rt) return;
-            chain_warm(*rt, t);                    // the join stops it
+            chain_warm(*rt);                       // the join stops it
             start_stream();
             if (shared_warm) drain_warm(*rt);  // the join stops it too (drains_stop_at_join)
             note_warm_end();
@@ -790,7 +790,7 @@ void SpecPass::worker(unsigned t) {
             publish_new();
             publish_written();
             publishing.fire();
-            chain_warm(*rt, t);  // while the serial pass runs: the join stops it
+            chain_warm(*rt);  // while the serial pass runs: the join stops it
             start_stream();
             drain_warm(*rt);  // the join stops it too (drains_stop_at_join)
             note_warm_end();
@@ -804,7 +804,7 @@ void SpecPass::worker(unsigned t) {
 // reads, spec_jobs or warm_queue; st, rec and proc are this run's own; the backend's interface is const and its only
 // shared writes are flat-cache fills of what db_ returned at this snapshot (host_backend_db.hpp get_account/get_storage/
 // get_code). Callers: a task with no chain left to claim, so no real run waits for this one.
-void SpecPass::chain_warm(const HostDb::Txn& txn, unsigned t) {
+void SpecPass::chain_warm(const HostDb::Txn& txn) {
     if (chain_warm_jobs.empty()) return;
     const BlockPipeline::TestHooks* const th = cfg.test_hooks;
     auto stop = [&] {

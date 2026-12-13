@@ -1291,7 +1291,6 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(node_defaults::kNodeCacheMb == 2048);
     CHECK(node_defaults::kFlatCacheMb == 2048);
     CHECK(node_defaults::kVerifyStubReads);
-    CHECK(pc.coalesce_meter);  // folded at the record's value (fold phase P1)
     CHECK(pc.pool_warm_dump == 10);
     CHECK(pc.pool_warm_max_age == 16);
     CHECK(pc.spec_scout_miss_budget == 0);

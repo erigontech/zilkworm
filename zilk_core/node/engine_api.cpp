@@ -1639,9 +1639,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"slots\":" + std::to_string(job.out.db_slots) +
                                            ",\"codes\":" + std::to_string(job.out.db_codes) + "}"
                                      : std::string{}) +
-                                // coalesce: the write-coalescing meter's latest reading (glossary: docs/host-exec/valid-line.md).
-                                (detail && job.out.coalesce.valid ? ",\"coalesce\":" + job.out.coalesce.json()
-                                                              : std::string{}) +
                                 // --log-detail's attribution, before "us" so that "us" and "majflt"
                                 // stay the line's last two members: "tclass" the thread classes' own
                                 // faults and off-CPU time, "race_tx_*" what each awaited capture's

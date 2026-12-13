@@ -532,7 +532,7 @@ struct SpecPass {
   private:
     bool launch_respec(silkworm::RespecRun& run);
     void worker(unsigned t);
-    void chain_warm(const HostDb::Txn& txn, unsigned t);
+    void chain_warm(const HostDb::Txn& txn);
     void stream_pass() noexcept;
     void start_stream() noexcept;
 };

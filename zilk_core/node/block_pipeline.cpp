@@ -3695,8 +3695,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.wit_tail_us = at.tail_us;
         }
         const auto t_tail = clock::now();
-        // The same way: sync() joined the last commit, so this is the report of the block it landed.
-        if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();
         // And its phases, which is how the witness write that follows the commit's own figures --
         // the time the figures stop short of -- reaches the line at all.
         read_commit_phases(out.us);
@@ -4050,7 +4048,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
             publish_witness_settle(settled);
             read_commit_phases(out.us);  // this block's own (they landed with its commit)
-            if (cfg_.coalesce_meter) out.coalesce = coalesce_.report();  // this block's: it has landed
         }
 
         out.status = Outcome::Status::kValid;

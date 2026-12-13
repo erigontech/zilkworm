@@ -54,7 +54,6 @@
 #include <zilk_core/node/warm_refill.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
-#include <zilk_core/node/write_coalescing.hpp>
 
 namespace zilkworm::host {
 
@@ -550,12 +549,6 @@ class BlockPipeline {
         //! process's RSS and a reserve, clamped, and it drops to the floor
         //! while the kernel reports memory-pressure stalls.
         bool catchup_commit_mem_auto{false};
-        //! Meter, for every block that lands, how many of its trie-node, account and slot row writes the 8 and the 32
-        //! blocks before it also made: the share a node that commits every K blocks would not have to write
-        //! (write_coalescing.hpp). Runs on the commit thread once the commit has landed: about 1 ms and 10-20 MB. The
-        //! figures ride the next VALID line. The next block's execute() joins that thread, so with blocks back to back
-        //! (a catch-up) the ms is on the way, which is why it is off unless asked for.
-        bool coalesce_meter{false};
         //! The pool's sender pass (the parallel_for before the speculative
         //! pre-execution) hashes each transaction's signing RLP in a 4-way
         //! batch of equal-length lanes (Transaction::recover_senders) instead
@@ -1188,7 +1181,6 @@ class BlockPipeline {
     }
     //! The write-coalescing meter's tables. Written by the thread that commits, after a commit has landed; read by
     //! execute() once it has joined that thread (the report is also under a lock of its own).
-    WriteCoalescingMeter coalesce_;
     //! What one lap mark of the serial pass's meter costs here, measured when the pipeline is made (0: meter off).
     uint32_t serial_mark_ns_{0};
 

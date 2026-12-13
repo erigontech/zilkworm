@@ -84,9 +84,6 @@ Result<void> BlockPipeline::commit_now(const BlockWriteSet& ws, uint64_t number)
     last_commit_phases_.after.store(phase_us(t_flat, t_after), std::memory_order_relaxed);
     last_commit_phases_.majflt.store(faults_between(mf0, major_faults(false)), std::memory_order_relaxed);
     last_commit_phases_.bytes.store(dirty_bytes, std::memory_order_relaxed);
-    // After the commit's own figure is taken: the meter's time is not the commit's. Only blocks that landed are
-    // metered.
-    if (cfg_.coalesce_meter) coalesce_.observe(ws, dirty_bytes, retired_bytes);
     dbtrace::flush_block();  // off: one branch; on: the drain and the frame write
     return {};
 }

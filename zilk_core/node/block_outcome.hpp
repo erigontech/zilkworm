@@ -19,7 +19,6 @@
 #include <zilk_core/core/execution/tx_capture.hpp>  // NocapTx
 #include <zilk_core/dev/parallel_folds.hpp>  // RootUs
 #include <zilk_core/node/host_types.hpp>  // Error
-#include <zilk_core/node/write_coalescing.hpp>  // CoalesceReport
 
 namespace zilkworm::host {
 
@@ -54,10 +53,6 @@ struct Outcome {
     size_t acc_trie_unresolved{0};
     //! Rows a path-keyed store writes (one per position) vs distinct hashes.
     size_t node_positions{0};
-    //! The write-coalescing meter's latest reading (write_coalescing.hpp). It is of the last block whose commit has
-    //! landed -- the previous one, unless the commit is synchronous -- and says which. valid = false when the meter
-    //! is off, or nothing has landed since the start.
-    CoalesceReport coalesce;
     //! Where the block's wall time went, in microseconds: Outcome::Micros,
     //! the stretches execute() is cut into, printed as the VALID line's "us".
     struct Micros {
