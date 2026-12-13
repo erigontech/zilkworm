@@ -46,7 +46,7 @@ void BlockPipeline::pool_loop_() {
     bool gas_capped = false;
     bool again = false;  // the last round filled its batch: run the next one without waiting
     pool_dump::Sel head_sel, dumped;  // Config::pool_warm_dump: this head's selection so far, the last dumped one
-    uint64_t dump_head = 0, last_dump_head = 0, probed_head = 0;
+    uint64_t dump_head = 0, last_dump_head = 0;
     bool landed_due = false;
     const auto dump_out = [this](const std::string& s) {
         if (cfg_.pool_warm_dump_sink) cfg_.pool_warm_dump_sink(s); else sys_println(s);
@@ -67,10 +67,6 @@ void BlockPipeline::pool_loop_() {
         if (executing_.load() || pool_ == nullptr || cfg_.chain == nullptr) continue;
         if (!window_open()) continue;
         const HeadInfo head = this->head();
-        if (cfg_.mem_pressure_adapt && head.number != probed_head) {
-            probed_head = head.number;
-            (void)take_refault();  // feeds the pressure detector, a block late and off the engine thread
-        }
         // the engine drops a block's transactions from the pool just after the head moves: wait for it (one head at most)
         if (landed_due && head.number > dump_head &&
             (pool_settled_.load(std::memory_order_acquire) >= head.number || head.number > dump_head + 1)) {
