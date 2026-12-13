@@ -979,7 +979,6 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
             const size_t klen = encode_mem_key(owner, std::span<const uint8_t>{path, plen}, kb);
             if (cache != nullptr) {
                 cache->insert(std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
-                              Bytes{node->second.begin(), node->second.end()},
                               Bytes{node->second.begin(), node->second.end()});
             } else {
                 capture->push_back(CachedNode{std::string{reinterpret_cast<const char*>(kb), klen}, node->first,
