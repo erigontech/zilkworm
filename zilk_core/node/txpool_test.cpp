@@ -386,10 +386,8 @@ TEST_CASE("TxPool validates against state, replaces, and sweeps on blocks", "[no
     CHECK(st.stale == 1);
 }
 
-// --pool-senders: the front pass asks the pool for the sender of every hash it
-// holds. The answer is a copy taken under the pool's lock: what the pool no longer
-// holds -- replaced, included or evicted between the ask and the use -- is a miss,
-// never a stale sender.
+// The sender a hash's transactions recover is the signer's own: the test signer
+// and the pool's recovery must agree.
 TEST_CASE("the test signer produces the sender the pool recovers", "[node][txpool]") {
     for (uint64_t seed : {1u, 2u, 3u, 77u}) {
         const Key k{seed};

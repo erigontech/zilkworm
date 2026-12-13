@@ -42,7 +42,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/dev/root_checker.hpp>
 #include <zilk_core/node/arm_draw.hpp>
-#include <zilk_core/node/cl_stamps.hpp>  // --engine-pin-first-byte: the server's request pin
+#include <zilk_core/node/cl_stamps.hpp>  // the server's per-request clocks
 #include <zilk_core/node/bundle_assembler.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/index_trie.hpp>
@@ -1136,7 +1136,7 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     p.st_ = st;
     try {
         p.driver_ = std::thread([this, st] {
-            cpus::restore_startup();  // made by the engine thread: not its pin (--engine-pin-first-byte too)
+            cpus::restore_startup();  // made by the engine thread: not its pin
             front_run_(*st);
         });
     } catch (...) {
@@ -2473,7 +2473,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.heavy = respec->heavy();
                 r.stop_us = us(static_cast<uint64_t>(stop_ns));
                 r.map_us = us(respec->map_ns());
-                r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --respec-plan-begin-early
+                r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --sweep-in-wait
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
                 // The late sweep (--respec-late-sweep), beside the figures it changes: its predictions against `predicted`.

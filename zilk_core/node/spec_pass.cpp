@@ -1113,7 +1113,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
             if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
-            if (!respec) {  // not made in the barrier by --respec-plan-begin-early: the whole plan here, as always
+            if (!respec) {  // no --respec: the whole plan here, as always
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                               late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
                 respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));

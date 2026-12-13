@@ -1670,7 +1670,7 @@ class RespecRun {
                r3_late_.load(std::memory_order_relaxed) + r3_left_.load(std::memory_order_relaxed);
     }
     uint64_t map_ns() const noexcept { return map_ns_; }
-    //! plan_begin's own wall: the set-up, wherever it ran (--respec-plan-begin-early: the barrier's wait).
+    //! plan_begin's own wall: the set-up, wherever it ran (--sweep-in-wait: the barrier's wait).
     uint64_t begin_ns() const noexcept { return begin_ns_; }
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
 
@@ -2114,7 +2114,7 @@ class RespecRun {
     uint32_t plan_predicted_{0};     //!< what the plan's sweep had predicted (the late sweep's own is the difference)
     uint32_t plan_queued_{0};        //!< ...and queued
     uint64_t map_ns_{0};
-    uint64_t begin_ns_{0};   //!< plan_begin's own wall (--respec-plan-begin-early runs it in the barrier)
+    uint64_t begin_ns_{0};   //!< plan_begin's own wall (--sweep-in-wait runs it in the barrier)
     uint64_t late_ns_{0};    //!< the time the sweep took (plan's sweep alone in the early mode)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
     // --sweep-meter: the plan sweep's split (written by sweep_from alone, one thread).
