@@ -88,12 +88,12 @@ TEST_CASE("CapAdapt: a score is the mean of the cell's last 40 residuals", "[nod
     CapAdapt a;
     for (uint64_t i = 0; i < 100; ++i) a.observe(0, 2, 8000, i);  // a steady bucket: every residual is 0
     CHECK(*a.score(0, 2) == 0.0);
-    a.observe(0, 2, 9000, 200);  // 1000 above the bucket's mean, into a window of 40 zeros
+    a.observe(0, 2, 9000, 100);  // 1000 above the bucket's mean, into a window of 40 zeros
     CHECK(*a.score(0, 2) >= 24.0);
     CHECK(*a.score(0, 2) <= 26.0);
-    for (uint64_t i = 0; i < 39; ++i) a.observe(0, 2, 9000, 201 + i);
+    for (uint64_t i = 0; i < 39; ++i) a.observe(0, 2, 9000, 101 + i);
     CHECK(*a.score(0, 2) > 850.0);
-    for (uint64_t i = 0; i < 40; ++i) a.observe(0, 2, 8000, 300 + i);  // the expensive 40 leave the window
+    for (uint64_t i = 0; i < 40; ++i) a.observe(0, 2, 8000, 140 + i);  // the expensive 40 leave the window
     CHECK(*a.score(0, 2) < 0.0);
 }
 
