@@ -1900,8 +1900,7 @@ class RespecRun {
                 if (table_.state2(tx) != ReuseTable::kR2Queued) continue;
                 if (table_.serial_cursor() > tx) {
                     // The serial pass is past it: it would only be thrown away. Strictly past -- cursor == tx is the
-                    // pass AT the transaction (serial_reached is said before await2 asks, processor.cpp): its queued
-                    // job can still be claimed within the grace, and the pass waits for the run then.
+                    // pass AT the transaction (serial_reached is said before await2 asks, processor.cpp).
                     if (table_.skip2(tx)) late_.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }

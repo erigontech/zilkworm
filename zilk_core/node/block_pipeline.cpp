@@ -2479,11 +2479,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --respec-plan-begin-early
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
-                // The grace (--respec-claim-grace-us) and the late sweep (--respec-late-sweep), each beside the figures
-                // they change: the grace waits against `stolen`, the late sweep's predictions against `predicted`.
-                r.grace_n = rs.r2_grace_n;
-                r.grace_claimed = rs.r2_grace_claimed;
-                r.grace_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->r2_grace_waited_us, UINT32_MAX));
+                // The late sweep (--respec-late-sweep), beside the figures it changes: its predictions against `predicted`.
                 r.late_txs = respec->late_txs();
                 r.late_queued = respec->late_queued();
                 r.late_us = us(respec->late_sweep_ns());

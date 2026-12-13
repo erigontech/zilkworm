@@ -257,12 +257,6 @@ class BlockPipeline {
         //! it saves; the budget is for a thread that is not getting the CPU.
         uint32_t respec_wait_limit_us{1000};
         uint32_t respec_wait_budget_us{6000};
-        //! --respec-claim-grace-us: when the serial pass finds a queued second capture -- under the race it can reach a
-        //! transaction before a thread has claimed the job -- it gives the threads this long (microseconds; 0: never, the
-        //! pass takes the job at once as it always did) to claim it, and then waits for the run as it waits for one that
-        //! is being made. The wait spends `respec_wait_budget_us`. A claim saves the pass its execution of the
-        //! transaction; an expired grace costs its time and changes nothing.
-        uint32_t respec_claim_grace_us{0};
         //! --never-meter: step 0 of the predicted-no-job walker. Per never-queued serial re-execution, the VALID
         //! line's `reexec_tx` row adds the plan's reason it got no job (ReuseTable::NeverWhy), the lead from the
         //! plan's decision to the loop's arrival, and the run's wall (w, ld, ru). Needs --log-detail; nothing

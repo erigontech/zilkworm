@@ -641,9 +641,6 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("begin_us", r.begin_us);
     put("wait_us", r.wait_us);
     put("check_us", r.check_us);
-    put("grace_n", r.grace_n);
-    put("grace_claimed", r.grace_claimed);
-    put("grace_us", r.grace_us);
     put("late_txs", r.late_txs);
     put("late_queued", r.late_queued);
     put("late_us", r.late_us);

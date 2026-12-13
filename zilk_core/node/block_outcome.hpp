@@ -174,11 +174,6 @@ struct Outcome {
             uint32_t mode{0}, predicted{0}, queued{0}, run{0}, held{0}, failed{0}, missed{0}, false_pred{0}, stolen{0},
                      late{0}, fed{0}, dead{0}, unmodelled{0}, gas_out{0}, gas_in{0}, heavy{0}, stop_us{0}, map_us{0},
                      begin_us{0}, wait_us{0}, check_us{0};
-            //! The grace (--respec-claim-grace-us), beside `stolen`: queued second captures the serial pass gave the
-            //! threads a moment to claim (grace_n), of which a thread took within it (grace_claimed -- the pass then
-            //! waits for the run instead of executing the transaction), and the time those waits took (grace_us,
-            //! inside wait_us as well: the waits spend one budget).
-            uint32_t grace_n{0}, grace_claimed{0}, grace_us{0};
             //! The late sweep (--respec-late-sweep), beside `predicted`/`queued`: first captures that published after
             //! the cap and were predicted by the sweep kept going (late_txs -- ones the serial pass had already
             //! passed among them: their versions go into the maps, no job is queued), of which those queued to

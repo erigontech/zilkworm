@@ -312,6 +312,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "taking the txpool's recovered senders in the front pass measured no gain at 900 blocks per arm and is removed"},
     {"--respec-plan-begin-early", "off", nullptr,
      "making the re-speculation's plan set-up in the barrier wait measured no gain at 900 blocks per arm and is removed"},
+    {"--respec-claim-grace-us", "0", nullptr,
+     "no run ever set a claim grace: the serial pass takes a queued second capture at once, as it always did"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -739,16 +741,6 @@ void usage() {
         "                         making at most <n> us (default 1000), and 6 times that in all\n"
         "                         for a block, then executes the transaction itself; one that no\n"
         "                         thread has started is not waited for\n"
-"  --respec-claim-grace-us <n>\n"
-        "                         when the serial pass finds a queued second capture that no\n"
-        "                         thread has claimed yet (the race can reach a transaction before\n"
-        "                         its thread does), it gives the threads <n> us (default 0: take\n"
-        "                         it at once) to claim it, and then waits for the run as it waits\n"
-        "                         for one being made; the wait spends the same budget. A claim\n"
-        "                         saves the pass its execution of the transaction; a grace that\n"
-        "                         expires costs its time and changes nothing. Unmeasured: a claim\n"
-        "                         during the grace starts the transaction from scratch while the\n"
-        "                         engine idles -- expect no gain; measure before enabling\n"
         "  --read-memo <on|off|random>\n"
         "                         the engine reads the block's speculative workers' backend\n"
         "                         answers (a lock-free table, same snapshot only) before the shared\n"
@@ -1262,8 +1254,6 @@ int main(int argc, char** argv) {
     unsigned respec_threads = node_defaults::kRespecThreads;
     bool respec_threads_given = false;
     unsigned respec_wait_us = node_defaults::kRespecWaitUs;
-    uint32_t respec_claim_grace_us = 0;  // --respec-claim-grace-us: the grace a queued second capture gets (0: never)
-    bool respec_claim_grace_us_given = false;
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
@@ -1879,10 +1869,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_threads_given = true;
         }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
-        else if (a == "--respec-claim-grace-us") {
-            if (!num("--respec-claim-grace-us", respec_claim_grace_us, 0, 1000000)) return 2;
-            respec_claim_grace_us_given = true;
-        }
         else if (a == "--read-memo") {
             const auto k = parse_knob(next("--read-memo"), true);
             if (!k) { std::fprintf(stderr, "--read-memo: on, off or random\n"); return 2; }
@@ -2396,9 +2382,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (!respec &&
         (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
-         respec_claim_grace_us_given || respec_late_sweep_given || map3_async_given ||
+         respec_late_sweep_given || map3_async_given ||
          fed_defer_given || respec_job_gas_given || never_meter || sweep_meter || sweep_in_wait_given)) {
-        warn("--respec-threads, --respec-wait-us, --respec-rounds, --respec-claim-grace-us, "
+        warn("--respec-threads, --respec-wait-us, --respec-rounds, "
              "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas, --never-meter, --sweep-meter "
              "and --sweep-in-wait "
              "have no effect without --respec on");
@@ -2626,7 +2612,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
-    pc.respec_claim_grace_us = respec_claim_grace_us;
     pc.respec_late_sweep = respec_late_sweep;
     pc.never_meter = never_meter;
     pc.sweep_meter = sweep_meter;

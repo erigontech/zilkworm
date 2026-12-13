@@ -417,12 +417,6 @@ first capture not published when the serial pass was to start).
 | `respec_wait_us` | the serial pass waiting for second captures that threads were making (kept with the serial meter off, too) |
 | `respec_check_us` | its checks of the second captures it was given (the serial meter's: 0 with the meter off) |
 
-The grace (--respec-claim-grace-us), beside `respec_stolen`:
-`respec_grace_n` queued transactions the serial pass gave the threads a
-moment to claim, `respec_grace_claimed` of which a thread took within it
-(the pass waits for the run then, instead of executing the transaction),
-`respec_grace_us` the time those waits took (inside `respec_wait_us` as
-well -- the waits spend one budget).
 The late sweep (--respec-late-sweep), beside `respec_predicted`:
 `respec_late_txs` first captures that published after the cap and were
 predicted by the sweep kept going -- among them ones the serial pass had

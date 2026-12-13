@@ -1041,7 +1041,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
         respec->set_sweep_in_wait(sw_wait);
         reuse_table->round_two_limit = cfg.respec_wait_limit_us;
         reuse_table->round_two_budget = cfg.respec_wait_budget_us;
-        reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
         respec->plan_begin();
     }
     while (barrier_holds()) {
@@ -1125,7 +1124,6 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 respec->set_sweep_meter(cfg.sweep_meter);
                 reuse_table->round_two_limit = cfg.respec_wait_limit_us;
                 reuse_table->round_two_budget = cfg.respec_wait_budget_us;
-                reuse_table->claim_grace_us = cfg.respec_claim_grace_us;
                 respec->plan();
             } else {
                 respec->plan_sweep();
