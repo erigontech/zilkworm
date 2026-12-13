@@ -45,7 +45,7 @@ void BlockPipeline::pool_loop_() {
     uint64_t gas_left = 0;  // --pool-warm-gas-mult: this head's declared-gas allowance left; 0 with the cap off
     bool gas_capped = false;
     bool again = false;  // the last round filled its batch: run the next one without waiting
-    pool_dump::Sel head_sel, dumped;  // --pool-warm-dump: this head's selection so far, the last dumped one
+    pool_dump::Sel head_sel, dumped;  // Config::pool_warm_dump: this head's selection so far, the last dumped one
     uint64_t dump_head = 0, last_dump_head = 0, probed_head = 0;
     bool landed_due = false;
     const auto dump_out = [this](const std::string& s) {
@@ -110,7 +110,7 @@ void BlockPipeline::pool_loop_() {
             continue;
         }
         uint64_t cold_gas = 0;  // declared gas of what this round runs for the first time (the warmed prefix of a chain is not new)
-        pool_dump::Sel cold;    // --pool-warm-dump: those entries
+        pool_dump::Sel cold;    // Config::pool_warm_dump: those entries
         for (const auto& e : entries) {
             if (e->warmed_at == head.number) continue;
             cold_gas += e->tx.gas_limit;

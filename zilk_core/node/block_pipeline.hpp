@@ -473,7 +473,7 @@ class BlockPipeline {
         //! --mem-pressure-adapt on: read the cgroup once per block (not only with --log-detail) and keep
         //! the pressure figures on the VALID line (mem_pressure.hpp).
         bool mem_pressure_adapt{false};
-        //! --pool-warm-dump n: at a head whose prewarm budget ran out, print what the rounds selected
+        //! Config::pool_warm_dump (10): at a head whose prewarm budget ran out, print what the rounds selected
         //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool.
         uint32_t pool_warm_dump{10};
         std::function<void(const std::string&)> pool_warm_dump_sink;  //!< test only: default is the log
@@ -719,7 +719,7 @@ class BlockPipeline {
     //! The VALID line's "fill" object with its leading comma; empty with --fill-warm off.
     std::string fill_json() const;
     FillWarm* fill_warm_for_test() noexcept { return fill_warm_.get(); }
-    //! The engine API calls this once the pool has dropped a VALID block's transactions (--pool-warm-dump reads it).
+    //! The engine API calls this once the pool has dropped a VALID block's transactions (Config::pool_warm_dump reads it).
     void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
     //! The VALID line's "pressure" object with its leading comma; empty with --mem-pressure-adapt off.
     std::string pressure_json() const;
