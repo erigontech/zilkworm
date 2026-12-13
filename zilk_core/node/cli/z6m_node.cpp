@@ -2257,6 +2257,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
              "worker, so every capture it can have is published, and a sweep kept going would find nothing "
              "to revisit");
     }
+    if (respec_plan_begin_early_given && (respec_plan_begin_early || respec_plan_begin_early_random) && !respec_active) {
+        warn("--respec-plan-begin-early has no effect without the re-speculation (--respec on)");
+    }
     if (sweep_in_wait_given && (sweep_in_wait || sweep_in_wait_random) && !respec_active) {
         warn("--sweep-in-wait has no effect without the re-speculation (--respec on)");
     }
@@ -2460,6 +2463,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
     pc.respec_claim_grace_us = respec_claim_grace_us;
+    pc.respec_plan_begin_early = respec_plan_begin_early;
+    pc.respec_plan_begin_early_random = respec_plan_begin_early_random;
     pc.respec_late_sweep = respec_late_sweep;
     pc.respec_late_sweep_random = respec_late_sweep_random;
     pc.sweep_in_wait = sweep_in_wait;
@@ -2646,6 +2651,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
+        pr("respec_plan_begin_early", pc.respec_plan_begin_early + 2 * pc.respec_plan_begin_early_random);
         pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
