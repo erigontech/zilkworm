@@ -1227,7 +1227,7 @@ class RespecRun {
         dep_off_.push_back(0);
         deps_.clear();
         deps_.reserve(n * kMaxDeps);  // a job has at most kMaxDeps, and there are at most n jobs
-        cm_on_ = table_.meas;
+        cm_on_ = true;
         if (cm_on_) {
             try {
                 cm_tx_.reserve(n);
