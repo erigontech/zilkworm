@@ -1260,9 +1260,9 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(pc.respec_rounds == 3);
     CHECK(pc.respec_wait_budget_us == 6000);
     CHECK(pc.prewarm_threads == 64);
-    CHECK(pc.prefetch_threads == 32);
+    CHECK(pc.prefetch_threads == 64);
     CHECK(pc.pool_prewarm_threads == 16);
-    CHECK(pc.warm_width == 32);
+    CHECK(pc.warm_width == 64);
     CHECK(node_defaults::kParallelFolds == 8);
     // Node A's switches (test1-run/records/2G-config.cmd + 2G-fable1210c.rest).
     CHECK(pc.acct_fold_deletes);
@@ -1281,9 +1281,17 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(pc.prefetch_skip_warmed);
     CHECK(pc.pool_fill_keep);
     CHECK(pc.cache_targeted_unwind);
-    CHECK_FALSE(pc.coalesce_meter);  // meters stay explicit
-    CHECK(pc.pool_warm_dump == 0);
-    CHECK(pc.pool_warm_max_age == 0);
+    CHECK(pc.nocap_ahead);
+    CHECK(pc.precompile_cache);
+    CHECK(pc.sweep_in_wait);
+    CHECK(pc.pass_ahead);
+    CHECK(pc.sweep_meter);
+    CHECK(node_defaults::kMdbxLifo && node_defaults::kMdbxSyncEvery == 8);
+    CHECK(node_defaults::kNodeCacheMb == 2048 && node_defaults::kFlatCacheMb == 2048);
+    CHECK(node_defaults::kVerifyStubReads);
+    CHECK(pc.coalesce_meter);  // folded at the record's value (fold phase P1)
+    CHECK(pc.pool_warm_dump == 10);
+    CHECK(pc.pool_warm_max_age == 16);
     CHECK(pc.spec_scout_miss_budget == 0);
     CHECK_FALSE(pc.exec_start_cap_us.has_value());  // demote fills the race's cap
     CHECK(pc.absent_filter == AbsenceFilter::Mode::kOn);
