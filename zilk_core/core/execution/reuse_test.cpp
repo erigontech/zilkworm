@@ -4049,7 +4049,7 @@ std::optional<std::pair<Block, Captures>> captured_block(const Scenario& sc) {
 //! the barrier's wait (--sweep-in-wait) and applied by the sweep's steps, both over the same published captures; "" for
 //! nothing. `prepared` gets the number the wait prepared.
 std::string plans_differ(const Scenario& sc, const Block& block, const Captures& caps, const std::vector<uint8_t>& unpub,
-                          uint32_t& prepared) {
+                          uint32_t& prepared, bool late = false) {
     const auto table_with = [&] {
         auto t = std::make_unique<ReuseTable>(caps.size(), Mode::kApply);
         t->serial_meter = true;
@@ -4061,10 +4061,10 @@ std::string plans_differ(const Scenario& sc, const Block& block, const Captures&
         return t;
     };
     const auto plain = table_with();
-    silkworm::RespecRun off{*plain, block};
+    silkworm::RespecRun off{*plain, block, /*round3*/ false, late};  // late: --respec-late-sweep, the live path (predict_add)
     off.plan();
     const auto waited = table_with();
-    silkworm::RespecRun on{*waited, block};
+    silkworm::RespecRun on{*waited, block, /*round3*/ false, late};
     on.set_sweep_in_wait(true);
     on.plan_begin();
     while (on.sweep_wait()) {
@@ -4072,6 +4072,15 @@ std::string plans_differ(const Scenario& sc, const Block& block, const Captures&
     on.plan_sweep();
     prepared = on.sw_wait_txs();
     Problems out;
+    if (late) {  // the locked path: what the transactions wrote is in a map the late sweep would read
+        for (uint32_t i = 0; i < sc.txs.size(); ++i) {
+            if (off.map().added(i) != on.map().added(i)) {
+                out.add("added tx " + std::to_string(i) + " " + std::to_string(off.map().added(i)) + "/" +
+                         std::to_string(on.map().added(i)));
+                break;
+            }
+        }
+    }
     if (off.predicted() != on.predicted()) {
         out.add("predicted " + std::to_string(off.predicted()) + " vs " + std::to_string(on.predicted()));
     }
@@ -4141,17 +4150,19 @@ TEST_CASE("Respec: --sweep-in-wait prepares the published captures and leaves th
     REQUIRE(captured.has_value());
     const auto& [block, caps] = *captured;
     // All captures published when the plan is made, and every second one not yet: the sweep at the release leaves
-    // those aside, as without the flag.
-    for (const bool every_other : {false, true}) {
-        INFO("every other capture unpublished: " << every_other);
-        const std::vector<uint8_t> unpub = unpublished_mask(caps, every_other);
-        uint32_t prepared = 0;
-        const std::string diff = plans_differ(sc, block, caps, unpub, prepared);
-        INFO(diff);
-        CHECK(diff.empty());
-        // The wait prepared every capture that had published, and only those: the machinery ran.
-        CHECK(prepared == published_count(caps, unpub));
-        CHECK(prepared > 0);
+    // those aside, as without the flag. late: --respec-late-sweep's locked steps (predict_add), node A's live path.
+    for (const bool late : {false, true}) {
+        for (const bool every_other : {false, true}) {
+            INFO("late sweep: " << late << ", every other capture unpublished: " << every_other);
+            const std::vector<uint8_t> unpub = unpublished_mask(caps, every_other);
+            uint32_t prepared = 0;
+            const std::string diff = plans_differ(sc, block, caps, unpub, prepared, late);
+            INFO(diff);
+            CHECK(diff.empty());
+            // The wait prepared every capture that had published, and only those: the machinery ran.
+            CHECK(prepared == published_count(caps, unpub));
+            CHECK(prepared > 0);
+        }
     }
 }
 
@@ -4183,8 +4194,9 @@ TEST_CASE("Respec: --sweep-in-wait leaves the plan and the map the flag-off plan
                     continue;
                 }
                 const auto& [block, caps] = *captured;
+                const bool late = ((it - first) & 1) != 0;  // every second block through the late sweep's locked steps
                 uint32_t prepared = 0;
-                const std::string diff = plans_differ(sc, block, caps, unpublished_mask(caps, false), prepared);
+                const std::string diff = plans_differ(sc, block, caps, unpublished_mask(caps, false), prepared, late);
                 if (prepared == published_count(caps, unpublished_mask(caps, false))) ++prepared_blocks;
                 if (!diff.empty()) {
                     ++bad;

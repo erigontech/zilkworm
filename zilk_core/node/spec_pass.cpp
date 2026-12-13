@@ -939,11 +939,12 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre, unsigned i
     // --sweep-in-wait: the set-up and the published captures' preparing (RespecRun::sweep_wait)
     // run in the same wait; the sweep's steps at the release apply what was prepared, in the same
     // order and with the same predictions, so the plan is the flag-off one.
+    const bool pbe = plan_begin_early_for(cfg, block.header.number);  // each arm its own draw (valid-line.md: own salt)
+    const bool sw = sweep_in_wait_for(cfg, block.header.number);
     const bool early =
-        respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr &&
-        (plan_begin_early_for(cfg, block.header.number) || sweep_in_wait_for(cfg, block.header.number));
-    const bool sw_wait = early && sweep_in_wait_for(cfg, block.header.number);
-    if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) out.plan_begin_early_arm = early;
+        respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr && (pbe || sw);
+    const bool sw_wait = early && sw;
+    if (cfg.respec_plan_begin_early || cfg.respec_plan_begin_early_random) out.plan_begin_early_arm = early && pbe;
     if (cfg.sweep_in_wait || cfg.sweep_in_wait_random) out.sweep_in_wait_arm = sw_wait;
     if (early) {
         const bool map3_async =

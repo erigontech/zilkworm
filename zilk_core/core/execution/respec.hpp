@@ -574,8 +574,10 @@ class VersionMap {
     };
 
     //! One capture's `Prepared` (--sweep-in-wait). Touches the map only by making empty places: call it before any thread
-    //! reads the map (the plan's set-up is made, no worker has the map).
+    //! reads the map (the plan's set-up is made, no worker has the map). The lock pins that discipline against every
+    //! Guard-taking reader; the plan's own unlocked predict is the engine thread's, before the sweep.
     Prepared prepare(uint32_t tx, const TxCapture& cap) {
+        const std::lock_guard<std::mutex> lk{mu_};
         Prepared p;
         const auto& diff = cap.diff;
         // What the capture saw first of each account it modifies or deletes: the same scan add_versions makes.
@@ -1218,6 +1220,7 @@ class RespecRun {
             prep_.resize(n);
             prepared_.assign(n, 0);
             prep_pos_ = 0;
+            prepared_n_ = 0;
         }
         dep_off_.clear();
         dep_off_.reserve(n + 1);
@@ -1271,7 +1274,8 @@ class RespecRun {
     //! release is seen at the next look; the scan resumes where the last call left it, and wraps. False: nothing to
     //! prepare now -- every capture prepared, or the ones left not published.
     bool sweep_wait() noexcept {
-        if (!sweep_in_wait_ || n_ == 0) return false;
+        // The tables are plan_begin's: a set_sweep_in_wait after it leaves them empty, and the sweep adds every capture itself.
+        if (!sweep_in_wait_ || n_ == 0 || prep_.size() != n_ || prepared_.size() != n_ || prepared_n_ >= n_) return false;
         for (uint32_t k = 0; k < n_; ++k) {
             const uint32_t i = prep_pos_;
             prep_pos_ = prep_pos_ + 1 == n_ ? 0 : prep_pos_ + 1;
@@ -1286,6 +1290,7 @@ class RespecRun {
             } catch (...) {
                 prepared_[i] = 2;  // the sweep's own step makes it, as without the flag
             }
+            ++prepared_n_;
             sw_wait_ns_ += respec_detail::meter_since(t0);
             return true;
         }
@@ -1417,7 +1422,9 @@ class RespecRun {
             }
             const auto tx = static_cast<uint32_t>(cursor_);
             VersionMap::Prepared* prep =
-                sweep_in_wait_ && prepared_[cursor_] == 1 ? &prep_[cursor_] : nullptr;  // --sweep-in-wait
+                sweep_in_wait_ && prep_.size() > cursor_ && prepared_[cursor_] == 1
+                    ? &prep_[cursor_]
+                    : nullptr;  // --sweep-in-wait
             VersionMap::Prediction p;
             if (late_sweep_) {
                 // The serial pass and the rounds' threads change the map while this sweeps: predict_add takes
@@ -2257,7 +2264,7 @@ class RespecRun {
     bool sweep_in_wait_{false};
     std::vector<VersionMap::Prepared> prep_;
     std::vector<uint8_t> prepared_;
-    uint32_t prep_pos_{0}, sw_wait_txs_{0};
+    uint32_t prep_pos_{0}, prepared_n_{0}, sw_wait_txs_{0};
     uint64_t sw_wait_ns_{0};
     std::vector<uint32_t> late_revisit_;  //!< the first captures the plan's sweep found unpublished
                                           //!< (--respec-late-sweep): sweep_late revisits them, ascending, as
