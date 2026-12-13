@@ -2667,13 +2667,6 @@ TEST_CASE("The awaited mark and the race sums: note_race_tx", "[execution][reuse
     CHECK(table.race_tx.last_t0_ns == 9'999'999);
     CHECK(table.race_tx.last_gas == 80'000);
     CHECK(table.race_tx.last_gas_used == 40'000);
-    // Nothing is marked with the meter off -- the flag's own gate.
-    ReuseTable off{4, Mode::kApply};
-    off.note_race_tx(2, off.slot(2), 21'000, 0, 0);
-    CHECK_FALSE(off.awaited(2));
-    CHECK(off.stats.race_rows.empty());  // nor rows
-    CHECK(off.race_tx.n == 0);
-    CHECK(off.race_tx.last_gas == 0);
 }
 
 TEST_CASE("The nonce-gap classifier reads the check's why", "[execution][reuse][directed]") {

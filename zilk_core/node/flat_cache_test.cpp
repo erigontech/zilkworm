@@ -5631,7 +5631,9 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_map_us",   "respec_begin_us",  "respec_wait_us",   "respec_check_us",
                                           "respec_grace_n",
                                           "respec_grace_claimed", "respec_grace_us", "respec_late_txs",
-                                          "respec_late_queued", "respec_late_us"};
+                                          "respec_late_queued", "respec_late_us",
+                                          "respec_sw", "respec_sw_pred_us", "respec_sw_add_us", "respec_sw_deps_us",
+                                          "respec_sw_jobs_us"};
     const auto peak = std::find(parts.begin(), parts.end(), "warm_wr_mf");  // the last of the warming's (--warm-reads)
     REQUIRE(peak != parts.end());
     REQUIRE(parts.end() - peak > static_cast<std::ptrdiff_t>(respec.size()) + 1);
@@ -5653,7 +5655,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
     // A queued transaction is run by a thread or taken from the queue by the serial pass, not both.
     CHECK(p["respec_stolen"].get<uint64_t>() + p["respec_run"].get<uint64_t>() <= p["respec_queued"].get<uint64_t>());
     CHECK(p["respec_map_us"].get<uint64_t>() > 0);
-    CHECK_FALSE(p.contains("respec_sw"));  // --sweep-meter off (the default): the split is not on the line
+    CHECK(p["respec_sw"] == 1);  // the sweep's split is always metered
     CHECK(p["ser_reexec_n"] == j["reuse"]["conflict"]);  // a second capture that held is no re-execution
     CHECK(p["ser_nocap_n"].get<uint64_t>() + j["reuse"]["ready"].get<uint64_t>() == txs.size());
 }
