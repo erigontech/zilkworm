@@ -3971,12 +3971,13 @@ Bytes fan_runtime(const evmc::address& leaf, uint8_t n) {
 const Bytes kKvRuntime{0x5f, 0x35, 0x60, 0x0a, 0x57, 0x60, 0x07, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54, 0x60, 0x01, 0x55, 0x00};
 constexpr uint64_t kKvSetGas = 43'123, kKvCopyGas = 45'240, kKvCopyAgainGas = 25'340;
 
-//! No calldata: slot 0 = 7 (kKvSetGas). With calldata: slot 0 non-zero -> STOP (23,151 gas); zero -> SLOAD in a loop
-//! until the gas is gone (only a walk sees that: it reads the pre-block 0 while the pass reads an earlier tx's 7).
-//! PUSH0 CALLDATALOAD PUSH1 10 JUMPI | PUSH1 7 PUSH0 SSTORE STOP | JUMPDEST PUSH0 SLOAD PUSH1 23 JUMPI |
-//! JUMPDEST PUSH0 SLOAD POP PUSH1 16 JUMP | JUMPDEST STOP
-const Bytes kGateRuntime{0x5f, 0x35, 0x60, 0x0a, 0x57, 0x60, 0x07, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54,
-                         0x60, 0x17, 0x57, 0x5b, 0x5f, 0x54, 0x50, 0x60, 0x10, 0x56, 0x5b, 0x00};
+//! No calldata: slot 0 = 7 (kKvSetGas). With calldata: slot 0 non-zero -> STOP (23,151 gas); zero -> KECCAK256 of
+//! 4 KiB in a loop until the gas is gone, ~0.1 s with an abort point in every turn (only a walk sees that: it reads
+//! the pre-block 0 while the pass reads an earlier tx's 7).
+//! PUSH0 CALLDATALOAD PUSH1 10 JUMPI | PUSH1 7 PUSH0 SSTORE STOP | JUMPDEST PUSH0 SLOAD PUSH1 26 JUMPI |
+//! JUMPDEST PUSH2 0x1000 PUSH0 KECCAK256 POP PUSH1 16 JUMP | JUMPDEST STOP
+const Bytes kGateRuntime{0x5f, 0x35, 0x60, 0x0a, 0x57, 0x60, 0x07, 0x5f, 0x55, 0x00, 0x5b, 0x5f, 0x54, 0x60,
+                         0x1a, 0x57, 0x5b, 0x61, 0x10, 0x00, 0x5f, 0x20, 0x50, 0x60, 0x10, 0x56, 0x5b, 0x00};
 constexpr uint64_t kGateReadGas = 23'151;
 
 //! CALL leaf() with a 32-byte answer; a non-zero answer (only a skipped call's placeholder: the leaf returns nothing)
@@ -4415,7 +4416,7 @@ TEST_CASE("BlockPipeline: --nocap-ahead-adapt: a walk the pass cuts short gives 
         r->hooks.nocap_ahead_hold_us = 3'000;  // a stall for the pass; far shorter than the walk's loop
     }
     // Block 1: tx 0 sets slot 0. Tx 1 (held on its worker): the pass reads 7 and stops; its walk, one frame, reads the
-    // pre-block 0 and loops over SLOAD until the pass has run the tx and stops it. Every frame the walk queued was
+    // pre-block 0 and loops over KECCAK256 until the pass has run the tx and stops it. Every frame the walk queued was
     // taken, it found no loop of calls and next to no reads -- and it says nothing: it did not end by itself.
     for (auto& r : f.rigs.rigs) r->probe->slow_at.store(1);
     FanRig::Txs b1;
