@@ -247,6 +247,7 @@ struct RetiredFlag {
     const char* why;       // one line: what the node does now
     const char* removed_in;  // the commit that removed it (12-10 rows); nullptr for the older rows
     bool refuse{false};    // the behaviour is gone whatever the value: any use exits 2
+    bool bare_ok{false};   // the old spelling could leave the value out (a switch that later took an optional on|off)
 };
 constexpr RetiredFlag kRetiredFlags[] = {
     {"--spec-pcore-lane", "0", nullptr, "the P-core lane was measured neutral and removed"},
@@ -432,6 +433,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--cache-targeted-unwind", "on,off", nullptr,
      "an unwind always brings back the keys the rolled-back blocks' undo records name and drops nothing else "
      "(on); a collection that gave up or a cache tagged off the old head still drops that cache whole"},
+    {"--shared-code-cache", "on,off", nullptr,
+     "one code-analysis cache for every EVM, across blocks and threads, is always on", nullptr, false, true},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -911,8 +914,6 @@ void usage() {
         "                         What the code read exactly (BALANCE, SELFBALANCE,\n"
         "                         a SELFDESTRUCT's recipient) is still exact. on (the\n"
         "                         default; bare --reuse-per-field = on)\n"
-        "  --shared-code-cache [on|off]  one code-analysis cache for every EVM, across\n"
-        "                         blocks and threads (default on; off: per block)\n"
         "  --reuse-speculation <off|shadow|on>\n"
         "                         keep the speculative pass's per-transaction\n"
         "                         results; shadow validates and compares them\n"
@@ -1003,11 +1004,8 @@ void usage() {
         "when it is merely ignored.\n"
         "\n"
         "Flags not listed with a default keep their old one: --engine-cpu\n"
-        "(machine-specific), --cache-persist (a path), --shared-code-cache,\n"
-        "--prefetch-skip-warmed (pending\n"
-        "measurement) and the store-layout flags\n"
-        "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes,\n"
-        "--verify-stub-reads).\n"
+        "(machine-specific), --cache-persist (a path) and the store-layout flags\n"
+        "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes).\n"
         "\n"
         "No TLS. The Engine API is expected on loopback; put a terminator in\n"
         "front of it if it must not be.\n");
@@ -1106,7 +1104,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
     bool payload_scan_random = false;   // --payload-scan random: each newPayload request draws scan or parse
     bool payload_scan = node_defaults::kPayloadScan;  // --payload-scan: strict newPayload scan streaming txs to the front pass
-    bool shared_code_cache = node_defaults::kSharedCodeCache;  // --shared-code-cache
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
@@ -1457,12 +1454,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--engine-cpu", n, 0, kMaxCpu)) return 2;
             engine_cpu = static_cast<int>(n);
         }
-        else if (a == "--shared-code-cache") {
-            // Bare = on (the old switch); an on|off value rides when given.
-            shared_code_cache = true;
-            if (i + 1 < argc && (std::string_view{argv[i + 1]} == "on" || std::string_view{argv[i + 1]} == "off"))
-                shared_code_cache = std::string_view{argv[++i]} == "on";
-        }
         else if (a == "--reuse-speculation") {
             const std::string v = next("--reuse-speculation");
             if (v == "off") reuse_mode = 0;
@@ -1503,15 +1494,20 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 return 2;
             }
             if (r->accepted != nullptr) {
-                const std::string v = next(r->name);
-                if (!retired_accepts(*r, v)) {
-                    const std::string in = r->removed_in == nullptr ? std::string{} : std::string{" in "} + r->removed_in;
-                    std::fprintf(stderr, "%s was removed%s (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
-                                 in.c_str(), r->why, retired_accepted_text(*r).c_str(),
-                                 r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(), v.c_str());
-                    return 2;
+                const bool bare = r->bare_ok && (i + 1 >= argc || std::string_view{argv[i + 1]}.starts_with("--"));
+                if (bare) {
+                    std::fprintf(stderr, "warning: %s is ignored: %s\n", r->name, r->why);
+                } else {
+                    const std::string v = next(r->name);
+                    if (!retired_accepts(*r, v)) {
+                        const std::string in = r->removed_in == nullptr ? std::string{} : std::string{" in "} + r->removed_in;
+                        std::fprintf(stderr, "%s was removed%s (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
+                                     in.c_str(), r->why, retired_accepted_text(*r).c_str(),
+                                     r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(), v.c_str());
+                        return 2;
+                    }
+                    std::fprintf(stderr, "warning: %s %s is ignored: %s\n", r->name, v.c_str(), r->why);
                 }
-                std::fprintf(stderr, "warning: %s %s is ignored: %s\n", r->name, v.c_str(), r->why);
             } else {
                 std::fprintf(stderr, "warning: %s is ignored: %s\n", r->name, r->why);
             }
@@ -1822,7 +1818,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
              "every block (--catchup-commit-batch is 1): nothing pends, so the bound never fires");
     }
     parallel_folds_setting().store(parallel_folds);
-    silkworm::set_shared_code_cache(shared_code_cache);
+    silkworm::set_shared_code_cache(node_defaults::kSharedCodeCache);
 #ifdef __linux__
     if (engine_cpu >= 0 && !can_pin_to_any({static_cast<unsigned>(engine_cpu)})) {
         std::fprintf(stderr, "--engine-cpu %d: this process cannot be pinned to that CPU (not present, offline "
@@ -2025,7 +2021,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("reuse_mode", pc.reuse_mode);
         pr("reuse_per_field", pc.reuse_per_field);
         pr("root_writes_only", pc.root_writes_only);
-        pr("shared_code_cache", shared_code_cache);
+        pr("shared_code_cache", node_defaults::kSharedCodeCache);
         pr("shared_node_cache_bytes", pc.shared_node_cache_bytes);
         pr("spec_race", pc.spec_race);
         pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
