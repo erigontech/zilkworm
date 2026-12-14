@@ -3458,8 +3458,10 @@ TEST_CASE("BlockPipeline: --nocap-ahead: the pass's end waits out a frame with n
     }
     CHECK(waited == 1);
 
-    // The throw: internal error, the walk had run (the hold), nothing is left running; the same block is then VALID.
-    r.hooks.nocap_ahead_hold_us = 20'000;
+    // The throw: internal error once the walk has run every frame (the count, not a sleep); nothing is left running;
+    // the same block is then VALID.
+    r.hooks.nocap_ahead_hold_us = 0;
+    r.hooks.nocap_ahead_fault_jobs = FanRig::kJobs;
     const FanRig::Txs b = f.whole_gas_block(f.fan, 100, FanRig::kFanGas);
     const auto block = f.build(b.txs, b.used, b.ok);
     const auto control = f.rigs.rigs[0]->run(block);
@@ -3470,6 +3472,8 @@ TEST_CASE("BlockPipeline: --nocap-ahead: the pass's end waits out a frame with n
     CHECK(thrown.status == Status::kInternalError);
     CHECK_FALSE(r.pipe->nocap_ahead_fault_for_test.load());
     CHECK(r.pipe->nocap_ahead_jobs_for_test() - jobs0 == FanRig::kJobs);
+    r.hooks.nocap_ahead_fault_jobs = 0;
+    r.hooks.nocap_ahead_hold_us = 20'000;  // the re-run's walk races its pass
     const auto again = r.run(block);
     REQUIRE(again.status == Status::kValid);
     CHECK(again.state_root == control.state_root);
