@@ -819,25 +819,17 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
     expect("wset keys", w.keys, uint64_t{s.keys[BackendReads::kAccount]} + s.keys[BackendReads::kSlot] + s.keys[BackendReads::kCode]);
     expect("wset eligible", w.elig, uint64_t{w.skip_ok} + w.disagree);
     at_most("wset round disagreements", w.disagree_r, w.disagree);
-    if (!pass.tamper && w.disagree - w.disagree_r != 0) {
-        // which earlier captures' diffs wrote the address (a worker chain predecessor's write the pass did not make)
-        std::string by;
-        for (size_t j = 0; j < w.first_tx && j < caps.size(); ++j) {
-            if (!caps[j]) continue;
-            for (const auto& m : caps[j]->diff.modified_accounts) {
-                if (m.addr != w.first_addr) continue;
-                by += " " + std::to_string(j) + "/w" + std::to_string(j < worker.size() ? worker[j] : 99);
-                for (const auto& [k, v] : m.modified_storage)
-                    if (w.first_kind == 'S' && k == w.first_key) by += "(slot)";
-            }
-            for (const auto& d : caps[j]->diff.deleted_accounts)
-                if (d == w.first_addr) by += " " + std::to_string(j) + "(deleted)";
+    // A first-capture disagreement needs a key an earlier capture of the same worker wrote (worker state persists).
+    if (!pass.tamper && w.disagree > w.disagree_r && w.first_tx < caps.size()) {
+        bool same_worker_wrote = false;
+        for (size_t j = 0; j < caps.size(); ++j) {
+            if (j == w.first_tx || !caps[j] || j >= worker.size() || worker[j] != worker[w.first_tx]) continue;
+            for (const auto& m : caps[j]->diff.modified_accounts)
+                same_worker_wrote |= m.addr == w.first_addr;
+            for (const auto& d : caps[j]->diff.deleted_accounts) same_worker_wrote |= d == w.first_addr;
         }
-        out.add("meter: wset first-capture disagreements " + std::to_string(w.disagree - w.disagree_r) + ": tx " +
-                std::to_string(w.first_tx) + " " + w.first_kind + " " + hex(w.first_addr) +
-                (w.first_kind == 'S' ? " key " + hex(w.first_key) : std::string{}) + ", earlier captures writing it:" + by +
-                "; tx worker w" + std::to_string(w.first_tx < worker.size() ? worker[w.first_tx] : 99) +
-                "; conflicted " + std::to_string(table.stats.conflict) + " first " + std::to_string(table.stats.first_conflict));
+        if (!same_worker_wrote) out.add("meter: wset disagreement at tx " + std::to_string(w.first_tx) + " " + hex(w.first_addr) +
+                                        " that no capture of its worker wrote");
     }
     if (st.conflict == 0 && !r2) {
         expect("account keys, no check failed", s.keys[BackendReads::kAccount], accounts);
@@ -2396,6 +2388,38 @@ TEST_CASE("Reuse: the written-set shadow counts an unwritten key whose compare f
     CHECK(v.ser.wset.disagree == 1);
     CHECK(v.ser.wset.disagree_r == 0);
     CHECK(v.ser.wset.elig == v.ser.wset.skip_ok + 1);
+}
+
+//! The written-set rule's blind spot: a worker's state persists, so tx2's capture read what tx1's capture wrote on the same
+//! worker; tx1's capture fails (tx0 set the gate) and its real run does not write slot 1, so nothing the pass applied wrote it.
+TEST_CASE("Reuse: the written-set shadow disagrees on a worker predecessor's write", "[execution][reuse][directed][meter]") {
+    Scenario sc;
+    sc.name = "written-set rule: a worker predecessor's write";
+    const address gate = addr_of(10);
+    sc.parent[addr_of(1)] = eoa(rich());
+    sc.parent[addr_of(30)] = eoa(rich());
+    sc.parent[addr_of(31)] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    Asm a;
+    const auto set = a.label(), read = a.label();
+    a.op(CALLDATASIZE).jumpi(set).op(CALLVALUE).jumpi(read);
+    const auto done = a.label();
+    a.push(0).op(SLOAD).jumpi(done).push(1).push(1).op(SSTORE).op(STOP);  // slot1 = 1 while slot0 == 0
+    a.place(done).op(STOP);
+    a.place(set).push(1).push(0).op(SSTORE).op(STOP);           // slot0 = 1
+    a.place(read).push(1).op(SLOAD).push(2).op(SSTORE).op(STOP);  // slot2 = slot1
+    sc.parent[gate] = contract(a.build());
+    sc.add({.from = addr_of(1), .to = gate, .data = bytes_of({1}), .worker = 0});
+    sc.add({.from = addr_of(30), .to = gate, .worker = 1});
+    sc.add({.from = addr_of(31), .to = gate, .value = 1, .worker = 1});
+    const Verdict v = check(sc, Pass{.keep_captures = true});
+    REQUIRE_FALSE(v.skipped);
+    CHECK(v.problems.empty());
+    CHECK(v.stats.conflict == 2);
+    CHECK(v.ser.wset.disagree == 1);
+    CHECK(v.ser.wset.first_tx == 2);
+    CHECK(v.ser.wset.first_kind == 'S');
+    CHECK(v.ser.wset.first_key == word(1));
 }
 
 TEST_CASE("WrittenSet: accounts, slots and wiped storage", "[execution][reuse]") {
