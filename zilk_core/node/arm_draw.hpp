@@ -35,7 +35,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kJobGasSalt, 0x2d358dccaa6c78a5ull) \
     X(kFoldPartsSalt, 0x9b05688c2b3e6c1full) \
     X(kRebaseAcctSalt, 0x2f8a3d5c14e9b067ull) \
-    X(kCertainSalt, 0x4b7a70e9b5b32944ull) \
     X(kScoutSalt, 0x61c8864680b583ebull) \
     X(kScoutBudgetSalt, 0x2545f4914f6cd917ull) \
     X(kCodeReadaheadSalt, 0x6c6f3b1d9a0e4f27ull) \
@@ -93,8 +92,6 @@ inline bool job_gas_used_arm(uint64_t block_number) noexcept { return (splitmix6
 inline bool rebase_acct_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kRebaseAcctSalt) & 1) != 0; }
 //! --fold-parts random: the block's arm (1 = large early folds run as parts).
 inline bool fold_parts_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFoldPartsSalt) & 1) != 0; }
-//! --p4-certain random: the block's arm (1 = its certain keys are read at arrival).
-inline bool certain_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kCertainSalt) & 1) != 0; }
 //! --spec-scout random: the block's arm (1 = non-pool chains scout first).
 inline bool scout_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kScoutSalt) & 1) != 0; }
 //! --scout-miss-budget random: the block's arm (1 = 16 budgeted reads, 0 = v1).

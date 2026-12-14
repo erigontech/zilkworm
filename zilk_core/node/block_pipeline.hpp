@@ -520,9 +520,9 @@ class BlockPipeline {
         bool rebase_acct{false}, rebase_acct_random{false};
         //! --p4-certain: the front pass hands the certain keys of the transactions the pool did not pre-execute
         //! -- senders, `to`s and their code, access lists, EIP-7702 targets -- to a small pool of readers that
-        //! runs beside execution, ahead of the workers (certain_prefetch.hpp). Random: per block, VALID line
-        //! `certain`, meters us.parts certain_{n,hit,us}. Needs --front-overlap.
-        bool p4_certain{false}, p4_certain_random{false};
+        //! runs beside execution, ahead of the workers (certain_prefetch.hpp). VALID line `certain`,
+        //! meters us.parts certain_{n,hit,us}. Needs --front-overlap.
+        bool p4_certain{false};  // test hook: the node always reads a block's certain keys (fold P5a)
         //! --spec-scout: a chain with a non-pool transaction runs first on a backend that never blocks -- a flat
         //! miss queues the key to the certain readers and answers a placeholder -- and a run that saw one is
         //! discarded and run again (spec_pass.cpp). Random: per block (VALID `scout`); auto: on while the EWMA of

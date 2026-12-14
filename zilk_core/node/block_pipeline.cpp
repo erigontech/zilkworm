@@ -472,7 +472,7 @@ class HeldBlock {
 //! The certain readers' threads (--p4-certain, --spec-scout): 0 when neither is on.
 unsigned certain_readers(const BlockPipeline::Config& cfg) noexcept {
     if (cfg.spec_scout != BlockPipeline::Config::Scout::kOff) return std::max(4u, cfg.spec_scout_readers);
-    return cfg.p4_certain || cfg.p4_certain_random ? 4u : 0u;
+    return cfg.p4_certain ? 4u : 0u;
 }
 
 void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
@@ -1046,7 +1046,7 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     st->block_number = block_number;
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
-    st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
+    st->certain = block_number != 0 && cfg_.p4_certain;
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count(),
@@ -1098,7 +1098,7 @@ FrontPass BlockPipeline::front_stream_begin(size_t n, uint64_t block_number) {
     st->block_number = block_number;
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
-    st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
+    st->certain = block_number != 0 && cfg_.p4_certain;
     st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1857,7 +1857,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             front->wait();
             block.transactions = front->take_txs();
             out.us.front = static_cast<uint32_t>(std::max<int64_t>(0, front->wall_us()));
-            if (cfg_.p4_certain || cfg_.p4_certain_random) out.certain_arm = front->certain();
+            if (cfg_.p4_certain) out.certain_arm = front->certain();
         } else if (block.transactions.size() >= 2) {
             probe::hit(probe::kNoFront);
             const unsigned nthreads = std::min<unsigned>(

@@ -412,6 +412,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "sum >= 8M (the record's; WIN -3.4% mean on node A)"},
     {"--chain-warm-min-gas", "#", nullptr, "the chain's gas floor is the record's 1000000"},
     {"--chain-warm-chain-gas", "#", nullptr, "the chain's gas sum is the record's 8000000"},
+    {"--p4-certain", "on,off,random", nullptr,
+     "a block's certain keys are always read at arrival on the certain readers (default on; needs --front-overlap)"},
     {"--fold-warm", "on,off,random", nullptr,
      "the prefetch always leaves a covered account's written slots out until its early fold has read them; "
      "WIN on both nodes"},
@@ -960,13 +962,6 @@ void usage() {
         "                         (append; 256 MiB, then one rollover to <path>.1): the\n"
         "                         live analysis reads flat_cache and the warm cache there\n"
         "                         without putting them on the operator's stdout.\n"
-        "  --p4-certain <on|off|random>\n"
-        "                         read a block's certain keys at arrival: the senders,\n"
-        "                         `to`s and their code, access lists and EIP-7702 targets\n"
-        "                         of the transactions the pool did not pre-execute, on\n"
-        "                         a small pool beside execution and ahead of the workers\n"
-        "                         (default on; random per block, VALID line certain 0/1,\n"
-        "                         us.parts certain_n/certain_hit/certain_us). Needs --front-overlap\n"
         "  --spec-scout <on|off|random|auto>\n"
         "                         a speculative chain with a transaction the pool did not\n"
         "                         pre-execute runs first on a backend that never blocks: a\n"
@@ -1152,7 +1147,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t mdbx_sync_every = node_defaults::kMdbxSyncEvery;
     int log_level = -1;  // --log-level: -1 = unset (Z6M_LOG_LEVEL, else info)
     std::string debug_log;  // --debug-log: where the lines info drops go; empty = drop them
-    bool p4_certain = node_defaults::kP4Certain, p4_certain_random = false, p4_certain_given = false;
+    bool p4_certain = node_defaults::kP4Certain;  // test hook: the node always reads a block's certain keys (fold P5a)
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
     uint32_t scout_miss_budget = 0;
     bool scout_miss_budget_random = false;
@@ -1329,13 +1324,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else { std::fprintf(stderr, "--log-level: info or debug\n"); return 2; }
         }
         else if (a == "--debug-log") { debug_log = next("--debug-log"); }
-        else if (a == "--p4-certain") {
-            const auto k = parse_knob(next("--p4-certain"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--p4-certain: on, off or random\n"); return 2; }
-            p4_certain = *k == Knob::On;
-            p4_certain_random = *k == Knob::Random;
-            p4_certain_given = true;
-        }
         else if (a == "--scout-miss-budget") {
             const std::string v = next("--scout-miss-budget");
             if (v == "random") {
@@ -1851,9 +1839,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
     }
-    if (p4_certain_given && (p4_certain || p4_certain_random) && !front_overlap) {
-        warn("--p4-certain has no effect without --front-overlap");
-    }
     if (catchup_commit_batch == 0) {
         // The point of the mode is a store nothing touches. A range apply or a
         // per-block catch-up would write it behind the pipeline's back -- the
@@ -2028,7 +2013,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.async_commit = true;
     pc.reap_teardown = true;
     pc.p4_certain = p4_certain;
-    pc.p4_certain_random = p4_certain_random;
     pc.spec_scout = spec_scout;
     pc.spec_scout_miss_budget = scout_miss_budget;
     pc.spec_scout_miss_budget_random = scout_miss_budget_random;
@@ -2095,7 +2079,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("mdbx_lifo", mdbx_lifo);
         pr("mdbx_sync_every", mdbx_sync_every);
         pr("note_after_reply", pc.note_after_reply + 2 * pc.note_after_reply_random);
-        pr("p4_certain", pc.p4_certain + 2 * pc.p4_certain_random);
+        pr("p4_certain", pc.p4_certain);
         pr("parallel_account_fold", pc.parallel_account_fold);
         pr("parallel_folds", parallel_folds);
         pr("payload_scan", payload_scan + 2 * payload_scan_random);
