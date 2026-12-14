@@ -101,7 +101,6 @@ int run_verify(const Args& a) {
     o.read_only = true;
     o.stub_account_leaves = true;
     o.stub_storage_leaves = true;  // read side only: resolve either kind
-    o.verify_stub_reads = true;
     auto db = HostDb::open(a.db, o);
     if (!db) {
         std::fprintf(stderr, "open failed: %s\n", to_string(db.error()));
@@ -189,7 +188,6 @@ int run_convert(const Args& a) {
     HostDb::Options o{};
     o.read_only = a.dry_run;
     o.stub_account_leaves = true;
-    o.verify_stub_reads = false;
     o.write_hash_nodes = false;
     // A batch dirties ~one leaf page per rewritten row; keep them in memory
     // until commit rather than spilling one at a time (see Options).

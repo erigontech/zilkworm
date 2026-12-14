@@ -178,7 +178,6 @@ struct Store {
         // commit_next the mover's flat row has moved on while its stub has
         // not (the trie is not folded), so a range reaching that leaf stops
         // short; the tests that commit read only the envelope's block.
-        o.verify_stub_reads = true;
         auto opened = HostDb::open(tmp.dir / "state.mdbx", o);
         REQUIRE(opened.has_value());
         db = std::move(*opened);

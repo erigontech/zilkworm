@@ -1289,7 +1289,6 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(node_defaults::kMdbxSyncEvery == 8);
     CHECK(node_defaults::kNodeCacheMb == 2048);
     CHECK(node_defaults::kFlatCacheMb == 2048);
-    CHECK(node_defaults::kVerifyStubReads);
     CHECK(pc.pool_warm_dump == 10);
     CHECK(pc.pool_warm_max_age == 16);
     CHECK(pc.spec_scout_miss_budget == 0);

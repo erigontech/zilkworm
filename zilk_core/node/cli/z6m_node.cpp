@@ -416,6 +416,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the trie-path prefetch always skips the paths the shared warming walked (on; pf_skip on the VALID line)"},
     {"--code-readahead", "on,off,random", nullptr,
      "a code value's pages are always advised in one madvise when it crosses a page (on; VALID code_ra 0/1)"},
+    {"--verify-stub-reads", nullptr, nullptr,
+     "the keccak of every leaf synthesized from a stub is always recomputed and one that does not match is refused"},
     {"--p4-certain", "on,off,random", nullptr,
      "a block's certain keys are always read at arrival on the certain readers (default on; needs --front-overlap)"},
     {"--fold-warm", "on,off,random", nullptr,
@@ -546,9 +548,6 @@ void usage() {
         "                         table, off = none, random = per block (on/slots/off);\n"
         "                         VALID line extent_prefault 0/1/2, us.parts ext_lookups/\n"
         "                         ext_willneed_kib\n"
-        "  --verify-stub-reads    recompute keccak of every leaf synthesized from a\n"
-        "                         stub row and refuse one that does not match the\n"
-        "                         stored hash (unit 18; counted as stub_hash_bad; default on)\n"
         "  --extent-dir <dir>     the extent region of a split store (unit 18 §18.5):\n"
         "                         required for, and only for, a store converted with\n"
         "                         z6m_dbcopy --extent-dir\n"
@@ -1036,7 +1035,6 @@ int main(int argc, char** argv) {
     }
     std::string db_path, jwt_path, addr{"127.0.0.1"};
     HostDb::Options dbo{};
-    dbo.verify_stub_reads = node_defaults::kVerifyStubReads;
     uint16_t port = 8551;
     size_t workers = 4;
     bool emit_witness = true;
@@ -1190,7 +1188,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--no-witness") emit_witness = false;
         else if (a == "--no-hash-nodes") dbo.write_hash_nodes = false;
         else if (a == "--extent-dir") dbo.extent_dir = next("--extent-dir");
-        else if (a == "--verify-stub-reads") dbo.verify_stub_reads = true;
         else if (a == "--stub-storage-leaves") dbo.stub_storage_leaves = true;
         else if (a == "--extent-prefault") {
             const std::string v = next("--extent-prefault");
@@ -2093,7 +2090,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("warm_width", pc.warm_width);
         pr("witness_defer", pc.witness_defer);
         pr("write_hash_nodes", dbo.write_hash_nodes);
-        pr("verify_stub_reads", dbo.verify_stub_reads);
         std::printf("warm_record=%s\n", pc.warm_record.c_str());
         return 0;
     }
