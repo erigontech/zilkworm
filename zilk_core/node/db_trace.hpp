@@ -37,7 +37,7 @@ inline constexpr uint8_t kFlagFound = 1u << 0;
 inline constexpr uint8_t kFlagDerived = 1u << 1;  //!< inside synthesize_
 inline constexpr uint8_t kFlagRaw = 1u << 2;      //!< journal/position touch
 inline constexpr uint8_t kFlagWriteTxn = 1u << 3;
-inline constexpr uint8_t kFlagMultiFault = 1u << 7;  //!< needs --db-trace-faults
+inline constexpr uint8_t kFlagMultiFault = 1u << 7;
 inline constexpr uint8_t kFlagKindShift = 4;
 inline constexpr uint8_t kFlagKindMask = 7u << kFlagKindShift;
 

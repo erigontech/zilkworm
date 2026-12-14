@@ -43,7 +43,7 @@
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
 #include <zilk_core/node/host_db.hpp>
-#include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (--log-detail §1.7.4)
+#include <zilk_core/node/pipeline_util.hpp>  // CgroupSample (§1.7.4)
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/reaper.hpp>
@@ -126,9 +126,9 @@ class BlockPipeline {
         bool account_fold_wrong_root{false};
         //! 1: the root-writes-only check names a wrong root, so the verdict's refold finds the header's; 2: and the refold meets a fault.
         uint8_t verdict_refold_seam{0};
-        //! --log-detail's fa meter reads this cgroup directory instead of resolving the process's own.
+        //! the fa meter reads this cgroup directory instead of resolving the process's own.
         std::string fa_dir;
-        //! --log-detail's fa meter reads this device stat file instead of the store's device.
+        //! the fa meter reads this device stat file instead of the store's device.
         std::string fa_dev_stat;
     };
 
@@ -263,7 +263,7 @@ class BlockPipeline {
         //! places); the plan's sweep at the release applies them in transaction order instead of inserting, and predicts
         //! as always, so its predicted and queued sets are the ones without the flag. The plan's set-up runs in the wait
         //! too. Needs --respec and a speculative pass. Random: per block, VALID line
-        //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us (--sweep-meter).
+        //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us.
         bool sweep_in_wait{false}, sweep_in_wait_random{false};
         //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
         bool read_memo{false};
@@ -646,7 +646,7 @@ class BlockPipeline {
     //! transactions move into the block there), and its header check runs on the
     //! front pool beside the senders. Null (or an empty pass): everything
     //! happens here, as it always did.
-    //! `pool_stamped` / `pool_warmed` (optional, --log-detail): the pool's marks by
+    //! `pool_stamped` / `pool_warmed` (optional): the pool's marks by
     //! transaction -- it holds the transaction / it pre-executed it on this head;
     //! `pool_warmed` is what the Outcome's poolsplit splits the block's runs by.
     Outcome execute(Block&& block, FrontPass* front = nullptr, bool catchup = false,
@@ -655,7 +655,7 @@ class BlockPipeline {
     //! Pure. The late path (deferred witness, root-writes-only) needs the write set complete before it lands: never a real batch.
     static BlockPlan plan_block(const Config& cfg, bool catchup, bool batch_active) noexcept;
 
-    //! --log-detail (redesign-r2-io.md §1.7.4): one reading of the container's own cgroup
+    //! redesign-r2-io.md §1.7.4: one reading of the container's own cgroup
     //! counters (the engine API calls it after the reply), as the deltas against the
     //! previous block's. valid is false when the files cannot be read and on the first
     //! block (no previous reading to delta against).
@@ -663,7 +663,7 @@ class BlockPipeline {
     //! The cgroup counters' deltas a -> b (valid set; run_delay_us is not a cgroup figure: 0).
     static Outcome::Refault refault_delta(const CgroupSample& a, const CgroupSample& b) noexcept;
 
-    //! --log-detail's fa meter: the tids of the block's worker threads -- the one pool
+    //! the fa meter: the tids of the block's worker threads -- the one pool
     //! runs the speculation, the prefetch and the warming.
     std::vector<int> fa_tids() const;
 
@@ -885,7 +885,6 @@ class BlockPipeline {
     HostDb& db_;
     Config cfg_;
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
-    std::atomic<bool> overlay_quiet_{true};  //!< no batched catch-up block since the last drained per-block start
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir
     //! Z6M_DEBUG_FOLD set to anything but empty or "0" at construction: the
@@ -1044,7 +1043,7 @@ class BlockPipeline {
     std::thread pool_thread_;
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
-    //! --log-detail (§1.7.4): the previous reading of the container's own cgroup
+    //! §1.7.4: the previous reading of the container's own cgroup
     //! counters, against which take_refault() makes the deltas.
     CgroupSample cg_prev_{};
     bool cg_have_{false};

@@ -31,7 +31,7 @@
 #include <zilk_core/core/chain/config.hpp>
 #include <zilk_core/core/execution/processor.hpp>  // ExecutionProcessor, Receipt
 #include <zilk_core/core/execution/respec.hpp>  // RespecRun
-#include <zilk_core/core/execution/task_meter.hpp>  // ClassMeter, TaskMeter (--log-detail §1.7.1)
+#include <zilk_core/core/execution/task_meter.hpp>  // ClassMeter, TaskMeter (§1.7.1)
 #include <zilk_core/core/execution/tx_capture.hpp>  // ReuseTable
 #include <zilk_core/core/protocol/param.hpp>  // kElasticityMultiplier, kMaxGasLimit
 #include <zilk_core/core/protocol/rule_set.hpp>  // rule_set_factory
@@ -323,7 +323,7 @@ struct SpecPass {
     }
 
     //! --chain-warm: the join stops the drains; the prefetch warms the paths they left (--root-writes-only: the read-only
-    //! ones in late_work). No prefetch: they finish. Not every block: cutting the written class is --warm-yield, which
+    //! ones in late_work). No prefetch: they finish. Not every block: cutting the written class
     //! lost on both nodes (they are the fold's paths).
     bool drains_stop_at_join() const noexcept {
         return shared_warm && !chain_warm_jobs.empty() && cfg.prefetch_threads > 1;
@@ -420,18 +420,18 @@ struct SpecPass {
     //! the drive at most, so this is the queue depth the warming added.
     std::atomic<unsigned> warm_inflight{0}, warm_peak{0};
     std::atomic<bool> respec_cancel{false};
-    //! --log-detail (redesign-r2-io.md §1.7.1): the pass's thread classes' own faults
+    //! redesign-r2-io.md §1.7.1: the pass's thread classes' own faults
     //! and off-CPU time, per block. The workers' transaction runs go to spec (begun
     //! before the serial pass started) or race (begun after), the warming chunks to
     //! warm, the re-speculation's capture runs to respec -- one sample pair per task,
     //! fetch_add'ed relaxed and read after the class's threads are joined. All zero
     //! with the flag off.
     ClassMeter k_spec, k_race, k_respec, k_warm;
-    //! --log-detail (§1.7.3): the block's cold-read histogram (misses that reached
+    //! §1.7.3: the block's cold-read histogram (misses that reached
     //! mdbx, by table), summed here from the workers', the re-speculation's, the
     //! serial backend's and the fold backends' own histograms. Zero with the flag off.
     MissHistTotals hist;
-    //! coldmiss_static: the block's senders and `to`s, filled before the workers start (--log-detail).
+    //! coldmiss_static: the block's senders and `to`s, filled before the workers start.
     StaticBloom stat_bloom;
     //! Set when the barrier has released the serial pass: a worker transaction begun
     //! after it is a race execution (the pass runs beside the workers). Relaxed: the
@@ -452,7 +452,7 @@ struct SpecPass {
     bool scout{false};
     CertainPrefetch* scout_pool{nullptr};
     std::vector<uint8_t> scout_pool_warm;
-    //! Z6M_RACE_COVER and --log-detail: the workers' runs log their cold keys, for the cover meter (launch sets it).
+    //! Z6M_RACE_COVER: the workers' runs log their cold keys, for the cover meter (launch sets it).
     bool race_cover{false};
     //! --scout-miss-budget: a scouting chain's flat misses read for real before the first placeholder (0: v1).
     uint32_t scout_miss_budget{0};
@@ -464,7 +464,7 @@ struct SpecPass {
     std::atomic<size_t> chain_warm_next{0};
     std::atomic<uint8_t> chain_warm_stop{0};
     std::atomic<uint64_t> chain_warm_runs{0}, chain_warm_reads{0}, chain_warm_ns{0};
-    //! --log-detail: the join's stop, and the last end of a worker's chain_warm + drain (clock ns); pf_join_warm.
+    //! the join's stop, and the last end of a worker's chain_warm + drain (clock ns); pf_join_warm.
     std::atomic<int64_t> join_stop_ns{0}, warm_end_ns{0};
     bool settled_{false};  //!< both joins done before a hand-over: the destructor has nothing to do (see settle)
 

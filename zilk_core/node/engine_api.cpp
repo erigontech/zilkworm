@@ -217,7 +217,7 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out) {
     put("nocap_n", s.nocap_n);
     put("nocap_first", s.nocap_first);
     put("nocap_mdbx", s.nocap_mdbx);
-    // The rebase lap's split (DirectState's probe meter; --log-detail only like the rest of "us").
+    // The rebase lap's split (DirectState's probe meter; like the rest of "us").
     put("slot_note", s.slot_note);
     put("slot_notes", s.slot_notes);
     put("code_copy", s.code_copy);
@@ -229,7 +229,7 @@ std::string serial_parts_json(const BlockPipeline::Outcome& out) {
     put("reexec_l", s.reexec_l);
     put("reexec_gap1", s.reexec_gap1);
     put("reexec_r", s.reexec_r);
-    // --log-detail: ser_reexec_notqueued by why no second capture was checked.
+    // ser_reexec_notqueued by why no second capture was checked.
     put("reexec_notqueued_never_n", s.reexec_nq_never);
     put("reexec_notqueued_skipped_n", s.reexec_nq_skipped);
     put("reexec_notqueued_late_n", s.reexec_nq_late);
@@ -334,7 +334,7 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
     put("late_txs", r.late_txs);
     put("late_queued", r.late_queued);
     put("late_us", r.late_us);
-    if (r.sw != 0) {  // --sweep-meter: the plan sweep's split, before the third round's figures
+    if (r.sw != 0) {  // the plan sweep's split, before the third round's figures
         put("sw", r.sw);
         put("sw_pred_us", r.sw_pred_us);
         put("sw_add_us", r.sw_add_us);
@@ -426,7 +426,7 @@ std::string io_stall_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string tclass_json(const BlockPipeline::Outcome& out) {
-    // --log-detail (redesign-r2-io.md §1.7.1): each thread class's own major page faults
+    // redesign-r2-io.md §1.7.1: each thread class's own major page faults
     // and its off-CPU time (wall minus CLOCK_THREAD_CPUTIME_ID), per block, one sample
     // pair per task boundary, summed into per-class atomics. The classes: the executing
     // workers' first run ("spec"), the re-speculation ("respec"), the race (worker runs
@@ -448,7 +448,7 @@ std::string tclass_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string race_tx_json(const BlockPipeline::Outcome& out) {
-    // --log-detail (redesign-r2-io.md §1.7.2): what each awaited capture's own run cost,
+    // redesign-r2-io.md §1.7.2: what each awaited capture's own run cost,
     // summed over the block's race waits (the wall and the database wait also maxed):
     // the transaction the serial pass waited for, its wall, its thread CPU, its own
     // major faults, the reads that reached mdbx for it and what they waited, and whether
@@ -474,7 +474,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
         j += out.pub_us[i] ? std::to_string(*out.pub_us[i]) : std::string{"-1"};
     }
     j += ']';
-    // --log-detail: one object per serial re-execution, in tx order: i the tx index, c its class
+    // one object per serial re-execution, in tx order: i the tx index, c its class
     // (ReuseTable::Stats::Rx: 0 missed / 1 failed2 / 2 notqueued / 3 stolen), gu the gas it used, a
     // the loop's arrival, us after the barrier release.
     j += ",\"reexec_tx\":[";
@@ -487,7 +487,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
              "}";
     }
     j += ']';
-    // --log-detail race / no-capture meter: one object per transaction the serial pass ran with no capture (c 0)
+    // race / no-capture meter: one object per transaction the serial pass ran with no capture (c 0)
     // or waited for (c 1), in tx order: cr the cold (mdbx) reads of the run that executed it -- c 0 the serial run's,
     // c 1 the awaited worker capture's -- rus the time inside them, st the worker run's start us after the launch
     // (-1: no run), wr the worker's reads when the pass arrived, ps pool-stamped, aw waited, us its own lap or wait.
@@ -501,7 +501,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
              ",\"us\":" + std::to_string(t.us) + "}";
     }
     j += ']';
-    // --spec-race-serial (--log-detail): the raced transactions, one row each: to 0 the pass's run was used
+    // --spec-race-serial: the raced transactions, one row each: to 0 the pass's run was used
     // (sel 0 cancelled, 1 tie), to 1 the worker's capture (sel 2); st, wr, us as race_tx's; af the loop's
     // time after the row's lap (us).
     j += ",\"raced_tx\":[";
@@ -513,7 +513,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
              std::to_string(t.reads_at) + ",\"us\":" + std::to_string(t.us) + ",\"af\":" + std::to_string(t.after) + "}";
     }
     j += ']';
-    // --log-detail chain meter (respec ran): the plan's predicted-conflict graph and its re-exec coverage.
+    // chain meter (respec ran): the plan's predicted-conflict graph and its re-exec coverage.
     if (out.chain_plan) {
         const auto& c = *out.chain_plan;
         auto arr4 = [](const uint32_t (&v)[4]) {
@@ -543,7 +543,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string coldmiss_json(const BlockPipeline::Outcome& out) {
-    // --log-detail (redesign-r2-io.md §1.7.3): the cold reads that reached mdbx, by table:
+    // redesign-r2-io.md §1.7.3: the cold reads that reached mdbx, by table:
     // how many, what they waited ("us"), and "h", the histogram of the major faults one
     // read took (0, 1, 2, 3 or more) -- the drive's latency under the node's real queue
     // depth, and which tables fault. Glossary: docs/host-exec/valid-line.md.
@@ -563,7 +563,7 @@ std::string coldmiss_static_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string flat_miss_absent_json(const BlockPipeline::Outcome& out) {
-    // --log-detail (M2): the flat-cache misses whose lookup found no row, by table and by
+    // M2: the flat-cache misses whose lookup found no row, by table and by
     // who read -- engine / awaited / other, and their total. The reads an absence filter
     // (plan item 5) would skip. Glossary: docs/host-exec/valid-line.md.
     auto kind = [](const BlockPipeline::Outcome::FlatMissAbsent::Kind& k) {
@@ -575,7 +575,7 @@ std::string flat_miss_absent_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string poolsplit_json(const BlockPipeline::Outcome& out) {
-    // --log-detail (§1.7.5): the block's transactions and their speculative runs split by
+    // §1.7.5: the block's transactions and their speculative runs split by
     // whether the pool had pre-executed them on this head -- does the pool's warming take
     // the cold reads off the transactions it saw. Absent without the pool's marks.
     // Glossary: docs/host-exec/valid-line.md.
@@ -589,7 +589,7 @@ std::string poolsplit_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string poolfill_json(const BlockPipeline::Outcome& out) {
-    // --log-detail: the pool rounds' flat-cache fills since the previous VALID line, per table; docs/host-exec/valid-line.md.
+    // the pool rounds' flat-cache fills since the previous VALID line, per table; docs/host-exec/valid-line.md.
     if (!out.poolfill.valid) return {};
     std::string s = ",\"poolfill\":{";
     const char* names[3] = {"acc", "slot", "code"};
@@ -604,7 +604,7 @@ std::string poolfill_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string refault_json(const BlockPipeline::Outcome& out) {
-    // --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup deltas over
+    // redesign-r2-io.md §1.7.4: the container's own cgroup deltas over
     // this block: working-set refaults, pages reclaimed from the cgroup, the change in
     // its file cache, its major faults, and the io.pressure "some" stall microseconds.
     // This replaces the io_stall 0/1 classifiers with a real meter. Glossary:
@@ -624,7 +624,7 @@ std::string refault_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string fa_json(const BlockPipeline::Outcome& out) {
-    // --log-detail (plan 4 item 7, plan 5 idea 0): what the block's faults held. rq_us: the worker
+    // plan 4 item 7, plan 5 idea 0: what the block's faults held. rq_us: the worker
     // pools' run-queue wait; off_us_per_fault: the block's reading threads' off-CPU time (tclass's
     // spec+respec+race+warm+fold, the engine's own wait excluded) over the process's major faults
     // -- concurrent and dependent off-CPU overlap, so an upper-ish aggregate, not one fault's
@@ -654,7 +654,7 @@ std::string fa_json(const BlockPipeline::Outcome& out) {
 }
 
 std::string mem_json(const BlockPipeline::Outcome& out) {
-    // --log-detail: the container's absolute memory levels (MiB) and memory.events deltas.
+    // the container's absolute memory levels (MiB) and memory.events deltas.
     const auto& m = out.mem;
     return ",\"mem\":{\"max_mib\":" + std::to_string(m.max_mib) + ",\"cur_mib\":" + std::to_string(m.cur_mib) +
            ",\"anon_mib\":" + std::to_string(m.anon_mib) + ",\"file_mib\":" + std::to_string(m.file_mib) +
@@ -1127,10 +1127,8 @@ void EngineApi::print_valid_line(const NoteJob& job) {
     // The CL-side legs (cl_stamps.hpp). "total" ends where this line ends: the reply
     // write is not yet done, so its leg is the previous request's "reply".
     // t_pipe_in is the pipeline's entry; a job without it kept no stamp, so the leg is 0, not the decode.
-    const auto dispatch_us = job.detail
-                                  ? std::chrono::duration_cast<std::chrono::microseconds>(
-                                        job.t_pipe_in - job.t_arrive).count()
-                                  : 0;
+    const auto dispatch_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        job.t_pipe_in - job.t_arrive).count();
     const auto cl_total_us = std::chrono::duration_cast<std::chrono::microseconds>(
         (job.posted ? job.t_payload_end : std::chrono::steady_clock::now()) - job.t_first_byte).count();
     // The engine's own stretches around the pipeline, from points already in scope:
@@ -1144,7 +1142,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
     const uint64_t gas_used = job.gas_used;
     const BlockPipeline::SharedNodesIo& sload = job.sload;
     const size_t pool_hits = job.pool_hits, pool_warmed = job.pool_warmed, tx_count = job.tx_count;
-    const bool detail = job.detail, scanned = job.scanned;
+    const bool scanned = job.scanned;
     sys_println("{\"newPayload\":\"VALID\",\"block\":" +
                                 std::to_string(job.head_number) +
                                 ",\"arrival_lag_ms\":" + std::to_string(lag) +
@@ -1154,12 +1152,10 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (scanned ? std::string{",\"scan\":1"}
                                          : payload_scan_random_ ? std::string{",\"scan\":0"} : std::string{}) +
                                 // io_stall: the slow-block classifier (glossary: docs/host-exec/valid-line.md).
-                                (detail ? io_stall_json(job.out) : std::string{}) +
-                                (detail
-                                     ? ",\"prefetched\":" + std::to_string(job.out.prefetched) +
-                                           ",\"prewarm_keys\":" + std::to_string(job.out.prewarm_keys) +
-                                           ",\"spec_left\":" + std::to_string(job.out.spec_left)
-                                     : std::string{}) +
+                                io_stall_json(job.out) +
+                                ",\"prefetched\":" + std::to_string(job.out.prefetched) +
+                                ",\"prewarm_keys\":" + std::to_string(job.out.prewarm_keys) +
+                                ",\"spec_left\":" + std::to_string(job.out.spec_left) +
                                 (job.out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*job.out.exec_cap_us) : std::string{}) +
                                 // --exec-start-cap random|adapt|adapt-ab: the arm (1 random, 2 adapt or adapt-ab's adapt arm,
                                 // 0 adapt-ab's fixed arm), the level (0..3, absent on the fixed arm) and the gas bucket (0..7).
@@ -1244,22 +1240,17 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                 : ",\"first_mismatch\":\"" + job.out.reuse_first_mismatch + "\"") +
                                            "}"
                                      : std::string{}) +
-                                (detail
-                                     ? ",\"witness_code_fallback\":" + std::to_string(job.out.witness_code_fallbacks) +
-                                           ",\"node_cache\":" + std::to_string(job.out.node_cache_size)
-                                     : std::string{}) +
+                                ",\"witness_code_fallback\":" + std::to_string(job.out.witness_code_fallbacks) +
+                                ",\"node_cache\":" + std::to_string(job.out.node_cache_size) +
                                 ",\"cache_hits\":" + std::to_string(job.out.node_cache_hits) +
                                 ",\"cache_misses\":" + std::to_string(job.out.node_cache_misses) +
                                 ",\"shared_hits\":" + std::to_string(job.out.shared_node_hits) +
                                 ",\"shared_misses\":" + std::to_string(job.out.shared_node_misses) +
-                                (detail
-                                     ? ",\"shared_entries\":" + std::to_string(job.out.shared_node_entries) +
-                                           ",\"shared_bytes\":" + std::to_string(job.out.shared_node_bytes) +
-                                           ",\"shared_evict\":" + std::to_string(job.out.shared_node_evict) +
-                                           ",\"shared_targeted\":" + std::to_string(job.out.shared_targeted)
-                                     : std::string{}) +
-                                (detail && sload.attempted
-                                     ? ",\"shared_load\":{\"kept\":" + std::to_string(sload.entries) +
+                                ",\"shared_entries\":" + std::to_string(job.out.shared_node_entries) +
+                                ",\"shared_bytes\":" + std::to_string(job.out.shared_node_bytes) +
+                                ",\"shared_evict\":" + std::to_string(job.out.shared_node_evict) +
+                                ",\"shared_targeted\":" + std::to_string(job.out.shared_targeted) +
+                                (sload.attempted ? ",\"shared_load\":{\"kept\":" + std::to_string(sload.entries) +
                                            ",\"seen\":" + std::to_string(sload.entries_seen) +
                                            ",\"bytes\":" + std::to_string(sload.bytes) +
                                            ",\"ms\":" + std::to_string(sload.ms) +
@@ -1267,14 +1258,12 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            (sload.ok ? std::string{} : ",\"discarded\":true") + "}"
                                      : std::string{}) +
                                 ",\"txs\":" + std::to_string(tx_count) +
-                                (detail
-                                     ? ",\"pool_hits\":" + std::to_string(pool_hits) +
-                                           ",\"pool_warmed\":" + std::to_string(pool_warmed) +
-                                           ",\"db\":{\"accounts\":" + std::to_string(job.out.db_accounts) +
-                                           ",\"slots\":" + std::to_string(job.out.db_slots) +
-                                           ",\"codes\":" + std::to_string(job.out.db_codes) + "}"
-                                     : std::string{}) +
-                                // --log-detail's attribution, before "us" so that "us" and "majflt"
+                                ",\"pool_hits\":" + std::to_string(pool_hits) +
+                                ",\"pool_warmed\":" + std::to_string(pool_warmed) +
+                                ",\"db\":{\"accounts\":" + std::to_string(job.out.db_accounts) +
+                                ",\"slots\":" + std::to_string(job.out.db_slots) +
+                                ",\"codes\":" + std::to_string(job.out.db_codes) + "}" +
+                                // the attribution, before "us" so that "us" and "majflt"
                                 // stay the line's last two members: "tclass" the thread classes' own
                                 // faults and off-CPU time, "race_tx_*" what each awaited capture's
                                 // own run cost, "coldmiss" the cold reads that reached mdbx by
@@ -1285,39 +1274,37 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // by the pool's pre-execution, "refault" the container's own cgroup
                                 // deltas over the block, "mem" its absolute levels, "fa" what the
                                 // block's faults held (glossary: docs/host-exec/valid-line.md).
-                                (detail ? ",\"cp_cold_us\":" +
-                                              std::to_string(static_cast<uint64_t>(job.out.us.db_account) + job.out.us.db_slot +
-                                                             job.out.us.db_code + job.out.race_tx.db_us)
-                                        : std::string{}) +
-                                (detail ? tclass_json(job.out) : std::string{}) +
-                                // --log-detail: the engine backend's cache hits (memo hits included) acc,slot,code, then their us
-                                (detail ? ",\"flat_main\":[" + std::to_string(job.out.flat_main_acc_hits) + "," +
-                                              std::to_string(job.out.flat_main_slot_hits) + "," +
-                                              std::to_string(job.out.flat_main_code_hits) + "," +
-                                              std::to_string(job.out.flat_main_acc_hit_us) + "," +
-                                              std::to_string(job.out.flat_main_slot_hit_us) + "," +
-                                              std::to_string(job.out.flat_main_code_hit_us) + "]"
-                                        : std::string{}) +
+                                ",\"cp_cold_us\":" +
+                                std::to_string(static_cast<uint64_t>(job.out.us.db_account) + job.out.us.db_slot +
+                                job.out.us.db_code + job.out.race_tx.db_us) +
+                                tclass_json(job.out) +
+                                // the engine backend's cache hits (memo hits included) acc,slot,code, then their us
+                                ",\"flat_main\":[" + std::to_string(job.out.flat_main_acc_hits) + "," +
+                                std::to_string(job.out.flat_main_slot_hits) + "," +
+                                std::to_string(job.out.flat_main_code_hits) + "," +
+                                std::to_string(job.out.flat_main_acc_hit_us) + "," +
+                                std::to_string(job.out.flat_main_slot_hit_us) + "," +
+                                std::to_string(job.out.flat_main_code_hit_us) + "]" +
                                 (job.out.read_memo_arm ? ",\"read_memo\":" + std::to_string(*job.out.read_memo_arm ? 1 : 0)
                                                        : std::string{}) +
                                 (job.out.memo_puts != 0 || job.out.memo_hits != 0
                                      ? ",\"memo_hits\":" + std::to_string(job.out.memo_hits) +
                                            ",\"memo_puts\":" + std::to_string(job.out.memo_puts)
                                      : std::string{}) +
-                                (detail ? race_tx_json(job.out) : std::string{}) +
-                                (detail ? coldmiss_json(job.out) : std::string{}) +
-                                (detail ? coldmiss_static_json(job.out) : std::string{}) +
-                                (detail ? flat_miss_absent_json(job.out) : std::string{}) +
-                                (detail ? poolsplit_json(job.out) : std::string{}) +
-                                (detail ? poolfill_json(job.out) : std::string{}) +
-                                (detail && job.out.refault.valid ? refault_json(job.out) : std::string{}) +
-                                (detail && job.out.mem.valid ? mem_json(job.out) : std::string{}) +
-                                (detail ? fa_json(job.out) : std::string{}) +
+                                race_tx_json(job.out) +
+                                coldmiss_json(job.out) +
+                                coldmiss_static_json(job.out) +
+                                flat_miss_absent_json(job.out) +
+                                poolsplit_json(job.out) +
+                                poolfill_json(job.out) +
+                                (job.out.refault.valid ? refault_json(job.out) : std::string{}) +
+                                (job.out.mem.valid ? mem_json(job.out) : std::string{}) +
+                                fa_json(job.out) +
                                 // the warm record's tally, "" with its flag off
                                 pipe_.warmrec_json() +
                                 // --absent-filter: the block's cumulative probes, "absent" answers,
                                 // verify false negatives, state and GiB; "" with the flag off
-                                (detail ? pipe_.absent_json() : std::string{}) +
+                                pipe_.absent_json() +
                                 probe::json() +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
@@ -1381,8 +1368,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"probe\":" + std::to_string(job.out.us.probe) +
                                 ",\"reap\":" + std::to_string(job.out.us.reap) +
                                 ",\"reap_inline\":" + std::to_string(job.out.us.reap_inline) +
-                                (detail
-                                     ? ",\"parts\":{\"commit_wait\":" + std::to_string(job.out.us.commit_wait) +
+                                ",\"parts\":{\"commit_wait\":" + std::to_string(job.out.us.commit_wait) +
                                 ",\"refresh_head\":" + std::to_string(job.out.us.refresh_head) +
                                 // commit_*: the previous block's commit thread's own phases.
                                 commit_parts_json(job.out) +
@@ -1408,23 +1394,23 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"chain_warm_us\":" + std::to_string(job.out.us.chain_warm_us) +
                                 // --nocap-ahead on or random only: the flag-off line is unchanged
                                 (job.out.nocap_ahead_arm
-                                     ? ",\"nocap_ahead_txs\":" + std::to_string(job.out.us.nocap_ahead_txs) +
-                                           ",\"nocap_ahead_early\":" + std::to_string(job.out.us.nocap_ahead_early) +
-                                           ",\"nocap_ahead_wide\":" + std::to_string(job.out.us.nocap_ahead_wide) +
-                                           ",\"nocap_ahead_cut\":" + std::to_string(job.out.us.nocap_ahead_cut) +
-                                           ",\"nocap_ahead_jobs\":" + std::to_string(job.out.us.nocap_ahead_jobs) +
-                                           ",\"nocap_ahead_drop\":" + std::to_string(job.out.us.nocap_ahead_drop) +
-                                           ",\"nocap_ahead_reads\":" + std::to_string(job.out.us.nocap_ahead_reads) +
-                                           ",\"nocap_ahead_us\":" + std::to_string(job.out.us.nocap_ahead_us) +
-                                           ",\"nocap_ahead_cpu_us\":" + std::to_string(job.out.us.nocap_ahead_cpu_us) +
-                                           ",\"nocap_ahead_stop_us\":" + std::to_string(job.out.us.nocap_ahead_stop_us)
-                                     : std::string{}) +
+                                ? ",\"nocap_ahead_txs\":" + std::to_string(job.out.us.nocap_ahead_txs) +
+                                ",\"nocap_ahead_early\":" + std::to_string(job.out.us.nocap_ahead_early) +
+                                ",\"nocap_ahead_wide\":" + std::to_string(job.out.us.nocap_ahead_wide) +
+                                ",\"nocap_ahead_cut\":" + std::to_string(job.out.us.nocap_ahead_cut) +
+                                ",\"nocap_ahead_jobs\":" + std::to_string(job.out.us.nocap_ahead_jobs) +
+                                ",\"nocap_ahead_drop\":" + std::to_string(job.out.us.nocap_ahead_drop) +
+                                ",\"nocap_ahead_reads\":" + std::to_string(job.out.us.nocap_ahead_reads) +
+                                ",\"nocap_ahead_us\":" + std::to_string(job.out.us.nocap_ahead_us) +
+                                ",\"nocap_ahead_cpu_us\":" + std::to_string(job.out.us.nocap_ahead_cpu_us) +
+                                ",\"nocap_ahead_stop_us\":" + std::to_string(job.out.us.nocap_ahead_stop_us)
+                                : std::string{}) +
                                 // --precompile-cache on or random only: calls answered from it, their gas, stores.
                                 (job.out.pcache_arm
-                                     ? ",\"pcache_hits\":" + std::to_string(job.out.us.pcache_hits) +
-                                           ",\"pcache_hit_gas\":" + std::to_string(job.out.us.pcache_hit_gas) +
-                                           ",\"pcache_stores\":" + std::to_string(job.out.us.pcache_stores)
-                                     : std::string{}) +
+                                ? ",\"pcache_hits\":" + std::to_string(job.out.us.pcache_hits) +
+                                ",\"pcache_hit_gas\":" + std::to_string(job.out.us.pcache_hit_gas) +
+                                ",\"pcache_stores\":" + std::to_string(job.out.us.pcache_stores)
+                                : std::string{}) +
                                 ",\"spec_t50_us\":" + std::to_string(job.out.us.spec_t50_us) +
                                 ",\"spec_t90_us\":" + std::to_string(job.out.us.spec_t90_us) +
                                 // What the pass had to work through, its tail, and the misses.
@@ -1510,30 +1496,30 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"note_probe_us\":" + std::to_string(job.out.us.note_probe_us) +
                                 // --early-storage-fold (early_fold.hpp): present only on a run that asked for it.
                                 (job.out.us.early_fold_mode == 0
-                                     ? std::string{}
-                                     : ",\"early_fold_mode\":" + std::to_string(job.out.us.early_fold_mode) +
-                                           ",\"early_fold_started\":" + std::to_string(job.out.us.early_fold_started) +
-                                           ",\"early_fold_used\":" + std::to_string(job.out.us.early_fold_used) +
-                                           ",\"early_fold_redone\":" + std::to_string(job.out.us.early_fold_redone) +
-                                           ",\"early_fold_late\":" + std::to_string(job.out.us.early_fold_late) +
-                                           ",\"early_fold_hook_us\":" + std::to_string(job.out.us.early_fold_hook_us) +
-                                           ",\"early_fold_snap_us\":" + std::to_string(job.out.us.early_fold_snap_us) +
-                                           ",\"early_fold_work_us\":" + std::to_string(job.out.us.early_fold_work_us) +
-                                           ",\"early_fold_wait_us\":" + std::to_string(job.out.us.early_fold_wait_us) +
-                                           ",\"early_fold_writers\":" + std::to_string(job.out.us.early_fold_writers) +
-                                           ",\"early_fold_unknown\":" + std::to_string(job.out.us.early_fold_unknown) +
-                                           ",\"early_fold_unknown_begin\":" + std::to_string(job.out.us.early_fold_unknown_begin) +
-                                           ",\"early_fold_pf_skip\":" + std::to_string(job.out.us.early_fold_pf_skip) +
-                                           ",\"fold_warm_slots\":" + std::to_string(job.out.us.fold_warm_slots) +
-                                           ",\"early_fold_awaited\":" + std::to_string(job.out.us.early_fold_awaited) +
-                                           ",\"early_fold_await_slots\":" + std::to_string(job.out.us.early_fold_await_slots) +
-                                           ",\"early_fold_await_work_us\":" + std::to_string(job.out.us.early_fold_await_work_us) +
-                                           ",\"early_fold_await_busy\":" + std::to_string(job.out.us.early_fold_await_busy) +
-                                           // Plan 6 idea 0: the largest awaited fold's slots by their
-                                           // writer's kind, and plan 6 §3's folds redone under parts.
-                                           ",\"early_fold_await_slots_cap\":" + std::to_string(job.out.us.early_fold_await_slots_cap) +
-                                           ",\"early_fold_await_slots_nocap\":" + std::to_string(job.out.us.early_fold_await_slots_nocap) +
-                                           ",\"early_fold_parts_unclean\":" + std::to_string(job.out.us.early_fold_parts_unclean)) +
+                                ? std::string{}
+                                : ",\"early_fold_mode\":" + std::to_string(job.out.us.early_fold_mode) +
+                                ",\"early_fold_started\":" + std::to_string(job.out.us.early_fold_started) +
+                                ",\"early_fold_used\":" + std::to_string(job.out.us.early_fold_used) +
+                                ",\"early_fold_redone\":" + std::to_string(job.out.us.early_fold_redone) +
+                                ",\"early_fold_late\":" + std::to_string(job.out.us.early_fold_late) +
+                                ",\"early_fold_hook_us\":" + std::to_string(job.out.us.early_fold_hook_us) +
+                                ",\"early_fold_snap_us\":" + std::to_string(job.out.us.early_fold_snap_us) +
+                                ",\"early_fold_work_us\":" + std::to_string(job.out.us.early_fold_work_us) +
+                                ",\"early_fold_wait_us\":" + std::to_string(job.out.us.early_fold_wait_us) +
+                                ",\"early_fold_writers\":" + std::to_string(job.out.us.early_fold_writers) +
+                                ",\"early_fold_unknown\":" + std::to_string(job.out.us.early_fold_unknown) +
+                                ",\"early_fold_unknown_begin\":" + std::to_string(job.out.us.early_fold_unknown_begin) +
+                                ",\"early_fold_pf_skip\":" + std::to_string(job.out.us.early_fold_pf_skip) +
+                                ",\"fold_warm_slots\":" + std::to_string(job.out.us.fold_warm_slots) +
+                                ",\"early_fold_awaited\":" + std::to_string(job.out.us.early_fold_awaited) +
+                                ",\"early_fold_await_slots\":" + std::to_string(job.out.us.early_fold_await_slots) +
+                                ",\"early_fold_await_work_us\":" + std::to_string(job.out.us.early_fold_await_work_us) +
+                                ",\"early_fold_await_busy\":" + std::to_string(job.out.us.early_fold_await_busy) +
+                                // Plan 6 idea 0: the largest awaited fold's slots by their
+                                // writer's kind, and plan 6 §3's folds redone under parts.
+                                ",\"early_fold_await_slots_cap\":" + std::to_string(job.out.us.early_fold_await_slots_cap) +
+                                ",\"early_fold_await_slots_nocap\":" + std::to_string(job.out.us.early_fold_await_slots_nocap) +
+                                ",\"early_fold_parts_unclean\":" + std::to_string(job.out.us.early_fold_parts_unclean)) +
                                 // --witness-defer: "wit_defer" 1 when this block's witness is built after the reply; the
                                 // previous block's deferred assembly: "wit_defer_mode" (0 none, 1 built, 3 failed), its us and bytes.
                                 ",\"wit_defer\":" + std::to_string(job.out.us.wit_defer) +
@@ -1583,8 +1569,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // block ran a third round.
                                 respec_parts_json(job.out) +
                                 // The serial pass's meter, after the last of the parts: ",\"ser_*\":N" members.
-                                serial_parts_json(job.out) + "}"
-                                     : std::string{}) +
+                                serial_parts_json(job.out) + "}" +
                                 "}" +
                                 // "majflt": the process's major page faults per stretch (the cold
                                 // reads of the mmap'd database).
@@ -1606,18 +1591,13 @@ void EngineApi::print_valid_line(const NoteJob& job) {
 }
 // The post-execute bookkeeping, engine thread (--note-after-reply off) or note worker (on):
 // the cgroup probe and the notes for every status, then a VALID block's pool marks and line.
-void EngineApi::note_head(BlockPipeline::Outcome& o, bool detail,
+void EngineApi::note_head(BlockPipeline::Outcome& o,
                           std::chrono::steady_clock::time_point from,
                           const std::function<void(const BlockPipeline::Outcome&)>& observer, uint32_t& post_us) {
-    if (detail) {
-        // --log-detail (§1.7.4): the container's own cgroup counters, read after the
-        // block's work (the line prints them): the deltas over this block. Nothing is
-        // read with the flag off.
-        const auto t_probe = std::chrono::steady_clock::now();
-        o.refault = pipe_.take_refault(&o.mem);
-        o.us.note_probe_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - t_probe).count());
-    }
+    const auto t_probe = std::chrono::steady_clock::now();
+    o.refault = pipe_.take_refault(&o.mem);
+    o.us.note_probe_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t_probe).count());
     note_reads(o);
     if (observer) observer(o);
     post_us = static_cast<uint32_t>(
@@ -1646,7 +1626,7 @@ void EngineApi::note_valid_tail(NoteJob& job) {
 
 void EngineApi::note_work(NoteJob& job) {
     const auto from = job.posted ? std::chrono::steady_clock::now() : job.t_exec_ret;
-    note_head(job.out, job.detail, from, job.observer, job.out.us.note_post_us);
+    note_head(job.out, from, job.observer, job.out.us.note_post_us);
     if (job.valid) note_valid_tail(job);
 }
 
@@ -1911,7 +1891,7 @@ void EngineApi::keep_canonical_nolock(uint64_t target, std::vector<BlockPtr>* pi
 
 BlockPipeline::Outcome EngineApi::execute_side_nolock(Block&& blk) {
     std::vector<evmc::bytes32> included;
-    std::vector<uint8_t> stamped;  // --log-detail (§1.7.2): the pool-stamped marks, by transaction
+    std::vector<uint8_t> stamped;  // §1.7.2: the pool-stamped marks, by transaction
     if (pool_ != nullptr) {
         // The senders it has recovered, and what it holds of the block's transactions. What it pre-executed (`warmed`) was
         // run on another head than this block's parent: not for this block.
@@ -2842,11 +2822,10 @@ std::string EngineApi::handle(std::string_view body) {
             // must not take valid pending transactions with it. The head is
             // re-read: a shallow reorg above may just have moved it.
             std::vector<evmc::bytes32> pool_included;
-            std::vector<uint8_t> pool_stamped;     // --log-detail (§1.7.2): the pool-stamped marks, by transaction
-            std::vector<uint8_t> pool_warm_marks;  // --log-detail (§1.7.5): of them, the ones the pool pre-executed
+            std::vector<uint8_t> pool_stamped;     // §1.7.2: the pool-stamped marks, by transaction
+            std::vector<uint8_t> pool_warm_marks;  // §1.7.5: of them, the ones the pool pre-executed
             if (pool_ != nullptr) {
                 std::vector<evmc::bytes32> warmed;
-                constexpr bool detail = true;
                 if (front.active()) {
                     // The pass hashed every transaction; the stamp is a lookup
                     // by hash. It does not set senders: the pass recovered
@@ -2854,12 +2833,10 @@ std::string EngineApi::handle(std::string_view body) {
                     // recovery), and a transaction has exactly one writer.
                     front.wait_hashes();
                     pool_hits = pool_->stamp_hashes(front.hashes(), pipe_.head().number, &warmed, &pool_included,
-                                                    detail ? &pool_stamped : nullptr,
-                                                    detail ? &pool_warm_marks : nullptr);
+                                                    &pool_stamped, &pool_warm_marks);
                 } else {
                     pool_hits = pool_->stamp_block(*blk, pipe_.head().number, &warmed, &pool_included,
-                                                   detail ? &pool_stamped : nullptr,
-                                                   detail ? &pool_warm_marks : nullptr);
+                                                   &pool_stamped, &pool_warm_marks);
                 }
                 pool_warmed = warmed.size();
                 pipe_.skip_prewarm(std::move(warmed), blk->header.number);
@@ -2885,7 +2862,7 @@ std::string EngineApi::handle(std::string_view body) {
                 }
                 out.us.note_pre_us = static_cast<uint32_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(t_pipe_in - t_note).count());
-            }  // without --log-detail the pool thread feeds the pressure detector (pool_loop_)
+            }  // the pool thread feeds the pressure detector (pool_loop_)
             if (!note_arm) {
                 note_reads(out);
                 if (outcome_observer_) outcome_observer_(out);
@@ -2917,7 +2894,6 @@ std::string EngineApi::handle(std::string_view body) {
                 job.tx_count = tx_count;
                 job.pool_included = std::move(pool_included);
                 job.sload = pipe_.shared_nodes_load();
-                job.detail = true;
                 job.scanned = scanned;
                 job.scan_random = payload_scan_random_;
                 job.observer = outcome_observer_;

@@ -122,10 +122,10 @@ class RootChecker {
     //! set, same witness either way; `p` must outlive the check.
     void set_parallel_folds(const ParallelFolds* p) noexcept { parallel_ = p; }
 
-    //! --log-detail: split the account fold into keccak and node-read time (acct_meter.hpp); off, no clock.
+    //! The account fold's split into keccak and node-read time (acct_meter.hpp).
     void set_acct_meter(bool v) noexcept { acct_meter_ = v; }
 
-    //! --log-detail: the same split of the storage folds the walk and finish_folds run; off, no clock.
+    //! The same split of the storage folds the walk and finish_folds run.
     void set_stor_meter(bool v) noexcept { stor_meter_ = v; }
 
     //! none_reread needs note_nodes off here and on in the later check.

@@ -183,7 +183,7 @@ class EarlyFolds final : public ::silkworm::AppliedObserver, public ::silkworm::
         bool dirty{false};          //!< written after its copy
         bool queued{false};         //!< written and not started
         EarlyFoldSet::Task* task{nullptr};
-        //! --log-detail (plan 6 idea 0): the slots its applied diffs wrote, by kind (writes, not distinct keys).
+        //! Plan 6 idea 0: the slots its applied diffs wrote, by kind (writes, not distinct keys).
         uint32_t slots_cap{0}, slots_nocap{0};
     };
     struct Due {

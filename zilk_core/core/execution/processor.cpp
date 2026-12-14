@@ -125,7 +125,7 @@ bool ExecutionProcessor::execute_transaction_watched(const Transaction& txn, Rec
     TxCapture* const cap = std::exchange(capture_, nullptr);
     if (cap != nullptr) {
         cap->clear();
-        if (cap->reads_ptr != nullptr) cap->reads_ptr->store(0, std::memory_order_relaxed);  // --log-detail: per run
+        if (cap->reads_ptr != nullptr) cap->reads_ptr->store(0, std::memory_order_relaxed);  // per run
         capturing.emplace(direct_view, *cap);
     }
     const evmone::state::StateView& evm1_state_view =
@@ -583,7 +583,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
 #ifdef HOST_EXEC
     size_t tx_index = 0;
     SerialLap lap{ser};  // the laps of the loop, each closed by a mark
-    // --log-detail: the re-exec rows never allocate mid-loop (one row per tx at most).
+    // the re-exec rows never allocate mid-loop (one row per tx at most).
     if (reuse_ != nullptr && reuse_->stats.rx_tx.capacity() < block_.transactions.size()) {
         try {
             reuse_->stats.rx_tx.reserve(block_.transactions.size());
@@ -629,7 +629,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         }
 #ifdef HOST_EXEC
         lap.mark(SerialStats::kValidate);
-        // --log-detail: the loop's arrival at the tx, origin of the re-exec rows' arr_us.
+        // the loop's arrival at the tx, origin of the re-exec rows' arr_us.
         const int64_t turn_ns = reuse_ != nullptr ? steady_now_ns() : 0;
         access_index_ = static_cast<uint32_t>(tx_index) + 1;
         // --spec-race: a capture a worker is still making is waited for (within bounds), one nobody has
@@ -739,7 +739,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                     if (reuse_->stats.conflict++ == 0) reuse_->stats.first_conflict = static_cast<uint32_t>(tx_index);
                     if (!why.empty()) ++reuse_->stats.conflict_keys[why];
                     if (reuse_->round_two() && !reuse_->predicted(tx_index)) ++reuse_->stats.r2_missed;
-                    // Why the re-execution happened (meter figures, --log-detail's gate): a capture
+                    // Why the re-execution happened (meter figures): a capture
                     // the pass had waited for that published late (L), a failed check whose
                     // observation is the sender's nonce (gap1, the chain gap), any other
                     // failed check (R).
@@ -758,7 +758,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
             const uint64_t rx_gas0 = cumulative_gas_used_;
             // Plan 6 idea 0: a transaction with no capture -- its own reads, its place in the sender chain, and how
             // far a worker was on it when the pass arrived. SerialStats keeps the block's three costliest. Not
-            // behind --log-detail (the serial meter's figures alone rank them); `evm` is, it needs the run's clock.
+            // ranked by the serial meter's figures alone; `evm` needs the run's clock.
             const bool nc_meter = ser != nullptr && reuse_ != nullptr && !rx;
             const bool nc_evm = nc_meter;
             std::optional<SerialStats::Phase> nc0;
@@ -845,7 +845,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
                 r.db_us = static_cast<uint32_t>(std::min<uint64_t>((p.wait_ns - nc0->wait_ns) / 1000, UINT32_MAX));
                 ser->note_nocap(r);
                 {
-                    // --log-detail race meter: the transaction's own row: its run's reads and time,
+                    // race meter: the transaction's own row: its run's reads and time,
                     // the worker's start and what it had read when the pass arrived, and the pool's stamp.
                     const bool pool = reuse_->pool_stamped != nullptr && tx_index < reuse_->pool_stamped->size() &&
                                       (*reuse_->pool_stamped)[tx_index] != 0;

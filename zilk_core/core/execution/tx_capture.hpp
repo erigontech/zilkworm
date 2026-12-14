@@ -115,7 +115,7 @@ struct TxCapture {
     //! Balances the code only compared against a threshold (value-carrying
     //! calls, CREATE endowments): re-checked, not required equal.
     std::vector<evmone::state::BalanceThreshold> balance_thresholds;
-    //! --log-detail (redesign-r2-io.md §1.7.2): what the worker's run of this
+    //! redesign-r2-io.md §1.7.2: what the worker's run of this
     //! transaction cost the thread and the database. The worker writes it after the
     //! run, before publish(i) makes it visible; the serial pass reads it at a race
     //! wait. Nothing fills or reads it with the flag off.
@@ -130,7 +130,7 @@ struct TxCapture {
         uint32_t absent_slot{0};  //!< ... and the slot reads
     };
     Meas meas{};
-    //! --log-detail (plan 6 idea 0): where the run's live read count goes, or null. One per capture slot
+    //! plan 6 idea 0: where the run's live read count goes, or null. One per capture slot
     //! (ReuseTable::reads), so the serial pass can say how far a worker was when it arrived.
     std::atomic<uint32_t>* reads_ptr{nullptr};
     std::vector<ColdRead> cold;  //!< Z6M_RACE_COVER only
@@ -189,7 +189,7 @@ class CapturingStateView final : public evmone::state::StateView {
     }
 
   private:
-    //! --log-detail (plan 6 idea 0): one more read of the run, for the serial pass's top-nocap rows.
+    //! plan 6 idea 0: one more read of the run, for the serial pass's top-nocap rows.
     void note_read_() const noexcept {
         if (cap_.reads_ptr != nullptr) cap_.reads_ptr->fetch_add(1, std::memory_order_relaxed);
     }
@@ -213,7 +213,7 @@ struct BackendReads {
 
 //! Plan 6 idea 0: one transaction the serial pass executed with no capture. SerialStats::note_nocap keeps a block's
 //! three costliest (cost(), then the gas limit); the VALID line carries them as "ser_nocap_top". `evm_us` and
-//! `worker_reads` are --log-detail's alone (0 without it).
+//! `worker_reads` come from the meter alone.
 struct NocapTx {
     uint32_t index{0};
     uint32_t chain_n{0}, chain_pos{0};  //!< its sender chain's transactions, and its place in it (0: no chain)
@@ -292,7 +292,7 @@ struct alignas(64) SerialStats {
         uint32_t db_total() const noexcept { return db[0] + db[1] + db[2]; }
     };
     Phase phase[kIds];
-    //! --log-detail: the rebase lap's split (DirectState's probe meter), ns of the recorder's slot notes and of
+    //! the rebase lap's split (DirectState's probe meter), ns of the recorder's slot notes and of
     //! the first-touched code bodies' two copies (the recorder's and the state's intern), and how many each covered.
     uint64_t slot_note_ns{0}, code_copy_ns{0};
     uint32_t slot_notes{0}, code_copies{0};
@@ -479,10 +479,10 @@ class ReuseTable {
             uint32_t n{0};
             uint64_t ns{0}, gas{0}, evm_ns{0};
         } rx[kRxClasses];
-        //! --log-detail: kRxNotQueued split by its second capture's state at the re-execution -- never queued
+        //! kRxNotQueued split by its second capture's state at the re-execution -- never queued
         //! (predicted, no job), skipped (queued, then given up), late (running, not published in time).
         uint32_t rx_nq_never{0}, rx_nq_skipped{0}, rx_nq_late{0};
-        //! --log-detail: one row per serial re-execution, in tx order.
+        //! one row per serial re-execution, in tx order.
         struct RxTx {
             uint32_t i{0}, cls{0};  //!< tx index, Rx class
             uint64_t gas{0};        //!< gas it used
@@ -491,7 +491,7 @@ class ReuseTable {
             uint8_t pa{0};          //!< --pass-ahead armed: the walker's verdict (ReuseTable::kPa*), 0 not reached
         };
         std::vector<RxTx> rx_tx;
-        //! --log-detail race / no-capture meter (B2), one row per transaction: i index, cls 0 a run with no
+        //! race / no-capture meter (B2), one row per transaction: i index, cls 0 a run with no
         //! capture / 1 a capture the pass waited for, gas it used, us its own lap (no capture) or wait.
         //! cold and read_us are the mdbx reads of the run that executed the transaction, by class: cls 0 the
         //! serial run's, cls 1 the awaited worker capture's -- not the serial check's, whose reads the worker's
@@ -529,7 +529,7 @@ class ReuseTable {
         for (auto& p : pub_us_) p.store(0, std::memory_order_relaxed);
     }
 
-    //! --log-detail race meter: its per-transaction state, allocated once when the pipeline turns the meter on.
+    //! race meter: its per-transaction state, allocated once when the pipeline turns the meter on.
     //! Left empty (and never written) with the flag off. A fresh vector: std::atomic is not movable.
     void enable_race_meter() {
         waited_.resize(caps_.size());
@@ -540,7 +540,7 @@ class ReuseTable {
     Mode mode() const noexcept { return mode_; }
     size_t size() const noexcept { return caps_.size(); }
 
-    //! --log-detail (plan 6 idea 0): transaction i's place in its sender chain (SpecPass::launch writes it, detail
+    //! plan 6 idea 0: transaction i's place in its sender chain (SpecPass::launch writes it, detail
     //! only, before any worker starts), and the --spec-scout keys its scout's worker wrote. The serial pass reads both
     //! into the no-capture rows.
     struct ChainPlace {
@@ -566,7 +566,7 @@ class ReuseTable {
     uint32_t reads_done(size_t i) const noexcept {
         return i < reads_.size() ? reads_[i].load(std::memory_order_relaxed) : 0;
     }
-    //! --log-detail: when a worker published i's first capture, us after the launch; nullopt: never.
+    //! when a worker published i's first capture, us after the launch; nullopt: never.
     void note_pub(size_t i, uint64_t us) noexcept {
         if (i < pub_us_.size()) pub_us_[i].store(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX - 1)) + 1, std::memory_order_relaxed);
     }
@@ -574,7 +574,7 @@ class ReuseTable {
         const uint32_t v = i < pub_us_.size() ? pub_us_[i].load(std::memory_order_relaxed) : 0;
         return v == 0 ? std::nullopt : std::optional<uint32_t>{v - 1};
     }
-    //! --log-detail race meter: when a worker's run of transaction i began, us after the launch; -1: no run.
+    //! race meter: when a worker's run of transaction i began, us after the launch; -1: no run.
     void note_run_start(size_t i, uint64_t us) noexcept {
         if (i < run_start_us_.size()) run_start_us_[i].store(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX - 1)) + 1, std::memory_order_relaxed);
     }
@@ -582,7 +582,7 @@ class ReuseTable {
         const uint32_t v = i < run_start_us_.size() ? run_start_us_[i].load(std::memory_order_relaxed) : 0;
         return v == 0 ? -1 : static_cast<int64_t>(v - 1);
     }
-    //! --log-detail race meter: the pass waited for transaction i's capture, whatever the wait ended with.
+    //! race meter: the pass waited for transaction i's capture, whatever the wait ended with.
     void note_wait(size_t i) noexcept {
         if (i < waited_.size()) waited_[i] = 1;
     }
@@ -902,14 +902,12 @@ class ReuseTable {
         uint8_t s = static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State);
         if (s == kR2Published) return &caps2_[i];
         if (s == kR2Queued) {
-            if (s == kR2Queued) {
-                uint8_t q = kR2Predicted | kR2Queued;
-                const uint8_t to = static_cast<uint8_t>(kR2Predicted | (on_executed ? kR2Stolen : kR2Skipped));
-                if (r2_[i].compare_exchange_strong(q, to, std::memory_order_acq_rel)) ++stats.r2_stolen;
-                return nullptr;
-            }
-            // claimed by a thread (kR2Running), or given up (kR2Skipped): what follows tells them apart
+            uint8_t q = kR2Predicted | kR2Queued;
+            const uint8_t to = static_cast<uint8_t>(kR2Predicted | (on_executed ? kR2Stolen : kR2Skipped));
+            if (r2_[i].compare_exchange_strong(q, to, std::memory_order_acq_rel)) ++stats.r2_stolen;
+            return nullptr;
         }
+        // claimed by a thread (kR2Running), or given up (kR2Skipped): what follows tells them apart
         if (s != kR2Running) return nullptr;
         const auto t0 = std::chrono::steady_clock::now();
         const auto left = std::chrono::microseconds{round_two_budget > round_two_waited_us ? round_two_budget - round_two_waited_us : 0};
@@ -1083,7 +1081,7 @@ class ReuseTable {
         rA_ = std::vector<std::atomic<uint8_t>>(caps_.size());
         vA_ = std::vector<std::atomic<uint8_t>>(caps_.size());
     }
-    //! --log-detail: what the walker did with a tx (the re-exec rows' `pa`).
+    //! what the walker did with a tx (the re-exec rows' `pa`).
     enum : uint8_t { kPaKept = 1, kPaGas = 2, kPaRan = 3, kPaFailed = 4, kPaRefused = 5, kPaLate = 6 };
     void note_ahead(size_t i, uint8_t v) noexcept {
         if (i < vA_.size()) vA_[i].store(v, std::memory_order_relaxed);
@@ -1194,7 +1192,7 @@ class ReuseTable {
     uint64_t race_queued_waits{0};   //!< ...waiting for a worker to take a queued one too heavy to execute at once
     uint64_t race_fallbacks{0};      //!< waits that ended with no capture: the pass executed the transaction
     uint64_t race_run_caps{0};       //!< waits the safety cap ended: a mark that outlived its worker (a bug)
-    //! --log-detail (redesign-r2-io.md §1.7.2): what each waited-for capture's own run cost,
+    //! redesign-r2-io.md §1.7.2: what each waited-for capture's own run cost,
     //! summed (and the wall and the database wait maxed) over the block's race waits. The
     //! pass writes it, transaction by transaction, out of the capture's Meas; plain members:
     //! one thread (the serial pass) writes and reads them. Zero with the flag off.
@@ -1212,7 +1210,7 @@ class ReuseTable {
         uint64_t last_gas_used{0};  //!< ... and what its capture's run used
     };
     RaceTx race_tx;
-    //! --log-detail: the barrier release (steady ns); 0 unset. Origin of RxTx::arr_us.
+    //! the barrier release (steady ns); 0 unset. Origin of RxTx::arr_us.
     int64_t arr_t0_ns{0};
     //! --rebase-acct: the block's arm; the DirectState the pass runs on carries the same one.
     bool rebase_acct{false};
@@ -1223,7 +1221,7 @@ class ReuseTable {
     //! Serial side, at a race wait that got its capture: read what the worker's run of it
     //! cost (TxCapture::Meas) into race_tx, mark the transaction awaited, and add its race row. `gas_limit`
     //! is the awaited transaction's own, `waited_us` the wait's time and `arrival_reads` the worker's reads
-    //! when the pass arrived there. Nothing with --log-detail off.
+    //! when the pass arrived there.
     void note_race_tx(size_t i, const TxCapture& cap, uint64_t gas_limit, uint32_t waited_us,
                       uint32_t arrival_reads) noexcept {
         ++race_tx.n;
@@ -1288,7 +1286,7 @@ class ReuseTable {
     std::vector<std::atomic<uint8_t>> ready_;
     std::vector<uint8_t> awaited_;  //!< serial side only: the pass waited for i's capture and got it
     std::vector<uint8_t> waited_;   //!< serial side only: the pass waited for i's capture, whatever it ended with
-    std::vector<ChainPlace> chain_place_;   //!< --log-detail: written before the workers start
+    std::vector<ChainPlace> chain_place_;   //!< written before the workers start
     std::vector<std::atomic<uint32_t>> scout_keys_;  //!< ... the scout's keys, worker-written
     std::vector<std::atomic<uint32_t>> reads_;       //!< ... a run's live read count, worker-written
     std::vector<std::atomic<uint32_t>> pub_us_;      //!< ... publish time + 1 (0: none), worker-written

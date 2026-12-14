@@ -232,7 +232,7 @@ WarmRecorder::Dump WarmRecorder::dump() noexcept {
             p += kRecordBytes;
         }
         std::memcpy(buf.data(), kMagic, 8);
-        // --warm-refill off: v1, which builds before v2 still load (they refuse v2 as "bad header").
+        // v1 records (older builds) still load; those builds refuse v2 as a bad header.
         put_u32(buf.data() + 8, kVersion);
         put_u32(buf.data() + 12, static_cast<uint32_t>(kRecordBytes));
         put_u64(buf.data() + 16, rows.size());
@@ -640,11 +640,6 @@ std::vector<std::pair<WarmNote, float>> WarmRecorder::ranked_(uint64_t h, size_t
     out.reserve(n);
     for (size_t i = 0; i < n; ++i) out.push_back({rows[i].second, static_cast<float>(rows[i].first)});
     return out;
-}
-
-std::vector<std::pair<WarmNote, float>> WarmRecorder::ranked(size_t max_rows) {
-    drain();
-    return ranked_(height_.load(std::memory_order_relaxed), max_rows);
 }
 
 double WarmRecorder::score_of(const WarmKey& k) {

@@ -108,7 +108,7 @@
 #include <zilk_core/core/common/empty_hashes.hpp>
 #include <zilk_core/core/execution/capture_check.hpp>
 #include <zilk_core/core/execution/processor.hpp>
-#include <zilk_core/core/execution/task_meter.hpp>  // ClassMeter, TaskMeter (--log-detail §1.7.1)
+#include <zilk_core/core/execution/task_meter.hpp>  // ClassMeter, TaskMeter (§1.7.1)
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -181,19 +181,19 @@ struct SlotHash {
     }
 };
 
-//! --sweep-meter: a clock read when the meter is on; the default mark (meter_since gives 0) reads none.
+//! A clock read; the default mark (meter_since gives 0) reads none.
 inline std::chrono::steady_clock::time_point meter_mark(bool on) noexcept {
     return on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 }
 
-//! --sweep-meter: ns from a meter_mark to now; 0 for an off mark, without a clock read.
+//! ns from a meter_mark to now; 0 for an off mark, without a clock read.
 inline uint64_t meter_since(std::chrono::steady_clock::time_point mark) noexcept {
     if (mark == std::chrono::steady_clock::time_point{}) return 0;
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - mark).count());
 }
 
-//! --sweep-meter: ns between two marks taken with meter_mark(true).
+//! ns between two marks taken with meter_mark(true).
 inline uint64_t meter_between(std::chrono::steady_clock::time_point from,
                                 std::chrono::steady_clock::time_point to) noexcept {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
@@ -270,7 +270,7 @@ class VersionMap {
         return predict_body(tx, cap, txn, per_field);
     }
 
-    //! --sweep-meter: the split of one predict_add's time (ns): the read checks, and the map's insert.
+    //! The split of one predict_add's time (ns): the read checks, and the map's insert.
     struct Spans {
         uint64_t pred_ns{0}, add_ns{0};
     };
@@ -281,7 +281,7 @@ class VersionMap {
     //! and what it did is better than what its first capture said it would. For a map that is filled while it is read
     //! (--respec-late-sweep's sweep, whose maps the rounds' threads read): the rounds' threads read
     //! it through the same lock, so their answers are ones the sweep had finished making room for or not at all -- never
-    //! half a transaction's. `spans` (--sweep-meter): its time added up there, three clock reads.
+    //! half a transaction's. `spans`: its time added up there, three clock reads.
     Prediction predict_add(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false,
                              Spans* spans = nullptr, Prepared* prep = nullptr) {
         const std::lock_guard lk{mu_};
@@ -1031,7 +1031,7 @@ class RespecOverlay final : public zilkworm::HostBackend {
 class RespecWorker {
   public:
     //! `inner`: the parent state, which must stay readable (and, for a database, on the snapshot the block executes on)
-    //! as long as the worker lives. `block_hashes`: the BLOCKHASH window. `klass` (--log-detail §1.7.1): the class the
+    //! as long as the worker lives. `block_hashes`: the BLOCKHASH window. `klass` (§1.7.1): the class the
     //! runs' own faults and off-CPU time are summed into, one sample pair per run; null costs nothing.
     RespecWorker(const Block& block, const ChainConfig& chain, const zilkworm::HostBackend& inner, const VersionMap& map,
                  std::span<const zilkworm::BlockHashEntry> block_hashes, zilkworm::host::ClassMeter* klass = nullptr)
@@ -1067,7 +1067,7 @@ class RespecWorker {
         state_.reset_for_block();
         if (protocol::validate_transaction(txn, state_, gas_limit_) != ValidationResult::kOk) return false;
         if (overlay_.unserved()) return false;  // the sender, or what validation read, could not be shown
-        // --log-detail (§1.7.1): the capture run is the re-speculation's task; one sample pair per run.
+        // §1.7.1: the capture run is the re-speculation's task; one sample pair per run.
         const zilkworm::host::TaskMeter tm{klass_};
         proc_->set_capture(&cap);
         Receipt receipt;
@@ -1100,7 +1100,7 @@ class RespecWorker {
     protocol::RuleSetPtr rules_;
     const Block& block_;
     const ChainConfig& chain_;
-    zilkworm::host::ClassMeter* klass_{nullptr};  //!< the runs' meter (--log-detail §1.7.1), null with the flag off
+    zilkworm::host::ClassMeter* klass_{nullptr};  //!< the runs' meter (§1.7.1), null when nothing metered it
     const uint64_t gas_limit_;
     std::optional<ExecutionProcessor> proc_;
 };
@@ -1364,9 +1364,9 @@ class RespecRun {
     void set_sweep_in_wait(bool v) noexcept { sweep_in_wait_ = v; }
     bool sweep_in_wait() const noexcept { return sweep_in_wait_; }
     uint32_t sw_wait_txs() const noexcept { return sw_wait_txs_; }  //!< first captures prepared in the wait
-    uint64_t sw_wait_ns() const noexcept { return sw_wait_ns_; }    //!< the preparing's wall there (--sweep-meter)
+    uint64_t sw_wait_ns() const noexcept { return sw_wait_ns_; }    //!< the preparing's wall there
 
-    //! --sweep-meter: the plan sweep's split (us.parts respec_sw_*), ns, the plan's own sweep only (not the late one).
+    //! The plan sweep's split (us.parts respec_sw_*), ns, the plan's own sweep only (not the late one).
     //! Call before plan(). Off: the sweep reads no clock. On: ~4 clock reads per transaction (~0.03 ms a block).
     uint64_t sw_pred_ns() const noexcept { return sw_pred_ns_; }    //!< the read checks (predict_body)
     uint64_t sw_add_ns() const noexcept { return sw_add_ns_; }      //!< the map's inserts (add_versions, predict_add's or add's)
@@ -1656,7 +1656,7 @@ class RespecRun {
     uint64_t begin_ns() const noexcept { return begin_ns_; }
     const std::vector<uint32_t>& jobs() const noexcept { return jobs_; }
 
-    //! --log-detail chain meter: the plan's sweep's predicted-conflict graph. Edge w -> i: w in i's Prediction::deps
+    //! chain meter: the plan's sweep's predicted-conflict graph. Edge w -> i: w in i's Prediction::deps
     //! (a predicted conflict that last moved a field i's first capture compared). comp[tx] = 1 + component id, 0 =
     //! not in a component of >= 2. `ucomp`: the same with the uncertain-only readers' edges too (no conflict, deps named).
     struct ChainGraph {
@@ -1665,7 +1665,7 @@ class RespecRun {
         uint32_t comps{0}, ucomps{0};
         std::vector<uint32_t> comp, ucomp;
     };
-    //! After stop_respec (the sweep is joined). Not ok without --log-detail or after an allocation failure.
+    //! After stop_respec (the sweep is joined). Not ok after an allocation failure.
     ChainGraph chain_graph() const noexcept {
         ChainGraph g;
         if (!cm_on_ || !cm_ok_) return g;
@@ -2099,9 +2099,9 @@ class RespecRun {
     uint64_t begin_ns_{0};   //!< plan_begin's own wall (--sweep-in-wait runs it in the barrier)
     uint64_t late_ns_{0};    //!< the time the sweep took (plan's sweep alone in the early mode)
     uint64_t late_sweep_ns_{0};      //!< the time the late sweep spent beside the pass (0 without the flag)
-    // --sweep-meter: the plan sweep's split (written by sweep_from alone, one thread).
+    // The plan sweep's split (written by sweep_from alone, one thread).
     uint64_t sw_pred_ns_{0}, sw_add_ns_{0}, sw_deps_ns_{0}, sw_jobs_ns_{0};
-    // --log-detail chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
+    // chain meter, written by the plan's sweep only: noted txs, 1 = uncertain-only, their deps (CSR).
     bool cm_on_{false}, cm_ok_{true};
     uint32_t cm_unpub_{0};
     std::vector<uint32_t> cm_tx_, cm_off_, cm_deps_;

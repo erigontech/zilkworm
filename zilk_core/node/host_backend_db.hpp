@@ -24,7 +24,7 @@
 #include <vector>
 #include <zilk_core/core/state_zz/host_backend.hpp>
 #include <zilk_core/core/trie_zz/acct_meter.hpp>
-#include <zilk_core/core/execution/task_meter.hpp>  // steady_wall_ns, thread_major_faults (--log-detail §1.7.3)
+#include <zilk_core/core/execution/task_meter.hpp>  // steady_wall_ns, thread_major_faults (§1.7.3)
 #include <zilk_core/print.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/trie_reader.hpp>
@@ -36,7 +36,7 @@ namespace zilkworm::host {
 //! code). Null in production; a failing test must clear it.
 inline void (*probe_slow_hook_for_test)() = nullptr;
 
-//! --log-detail (redesign-r2-io.md §1.7.3): one backend's cold reads that reached
+//! redesign-r2-io.md §1.7.3: one backend's cold reads that reached
 //! mdbx, by table: how many, what they waited, and the histogram of the major
 //! faults one read took (0 = the pages were there after all, 1, 2, 3 or more).
 //! One fault sample per read, on the reading thread; plain members, one backend
@@ -211,7 +211,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
                 ++reads_.account_hits;
                 break;
             case FlatCache::Hit::kMiss: {
-                // --log-detail (§1.7.3): the cold read, timed and fault-counted; the cache's
+                // §1.7.3: the cold read, timed and fault-counted; the cache's
                 // fill after it is not the drive's wait.
                 MissHist* mh = miss_meter_(miss_acc_);
                 MissMeter m{mh, &mf_last_};
@@ -400,7 +400,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     size_t node_cache_hits() const noexcept { return cache_hits_; }
     size_t node_cache_misses() const noexcept { return cache_misses_; }
 
-    //! --log-detail (§1.7.3): on, every read that reaches mdbx is timed and
+    //! On, every read that reaches mdbx is timed and
     //! fault-counted on the reading thread (miss_hist); off, nothing is sampled.
     void set_detail(bool on) noexcept { detail_ = on; }
     bool detail() const noexcept { return detail_; }
@@ -415,7 +415,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         t.node.add(miss_node_);
     }
 
-    //! --log-detail (§1.7.3): the meter's own measured cost, per table -- the wall around
+    //! §1.7.3: the meter's own measured cost, per table -- the wall around
     //! each read's fault sample, which the ReadStats miss windows of this backend contain
     //! (the meter only runs on the reads that reached mdbx, and so does this cost).
     //! Whoever reports those windows' waits subtracts it, so no reported wait carries the
@@ -428,7 +428,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         return {miss_acc_.own_ns, miss_slot_.own_ns, miss_code_.own_ns, miss_node_.own_ns};
     }
 
-    //! --log-detail (§1.7.2): the cold-read sums as the meter's own brackets hold them
+    //! §1.7.2: the cold-read sums as the meter's own brackets hold them
     //! (accounts, slots, codes), for the awaited capture: `n` and `ns` are exactly what
     //! the run's reads counted and waited, with no meter inside -- the ReadStats miss
     //! windows cover the meter too -- and `own_ns` (all four tables) is the meter's own
@@ -483,8 +483,8 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         bool seeded{false};
     };
     mutable MfCache mf_last_;
-    //! --log-detail: one cold read that reached mdbx, timed and fault-counted on this
-    //! thread into its table's histogram. A null hist (the flag off) samples nothing.
+    //! one cold read that reached mdbx, timed and fault-counted on this
+    //! thread into its table's histogram. A null hist (detail off) samples nothing.
     //!
     //! The meter's own cost is one fault sample per read, not one pair: the reading
     //! thread's majflt is cached between reads (the backend's MfCache, above -- the
@@ -594,7 +594,7 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     mutable evmc::bytes32 root_{};
     mutable bool root_loaded_{false};
     mutable TrieAgreement agree_{};
-    //! --log-detail (§1.7.3): the cold reads this backend made, by table; all zero
+    //! §1.7.3: the cold reads this backend made, by table; all zero
     //! (and never written) with the flag off.
     bool detail_{false};
     void log_cold_(uint8_t kind, const evmc::address& a, const evmc::bytes32& k,

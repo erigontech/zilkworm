@@ -78,11 +78,11 @@ Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
 std::string serial_parts_json(const BlockPipeline::Outcome& out);
 //! Plan 4's clocks as "us"."parts" members (`,"xt_pre_us":N,...`), between "rwo_ws_unlink" and "commit".
 std::string p4_parts_json(const BlockPipeline::Outcome& out);
-//! `,"coldmiss_static":{...}` (--log-detail).
+//! `,"coldmiss_static":{...}`.
 std::string coldmiss_static_json(const BlockPipeline::Outcome& out);
-//! `,"refault":{...}` (--log-detail).
+//! `,"refault":{...}`.
 std::string refault_json(const BlockPipeline::Outcome& out);
-//! `,"fa":{...}` (--log-detail, plan 4 item 7's fault attribution).
+//! `,"fa":{...}` (plan 4 item 7's fault attribution).
 std::string fa_json(const BlockPipeline::Outcome& out);
 
 //! The re-speculation's figures (Outcome::Micros::Respec) as members of the VALID line's "us"."parts" object, between the
@@ -235,7 +235,7 @@ class EngineApi {
         size_t pool_hits{0}, pool_warmed{0}, tx_count{0};
         std::vector<evmc::bytes32> pool_included;
         BlockPipeline::SharedNodesIo sload{};
-        bool detail{false}, scanned{false}, scan_random{false};
+        bool scanned{false}, scan_random{false};
         bool valid{false};    //!< kValid: the tail (the pool's marks, the VALID line) runs too
         bool posted{false};   //!< handed to the note worker (its stretches are its own)
         std::function<void(const BlockPipeline::Outcome&)> observer;
@@ -349,9 +349,9 @@ class EngineApi {
     //! VALID block, the pool's settled mark and the VALID line. The flag-off path runs the
     //! same two in place (note_head before the switch, note_valid_tail in the kValid case).
     void note_work(NoteJob& job);
-    //! The probe (one cgroup reading, --log-detail) and the note counters; post_us the
+    //! The probe (one cgroup reading) and the note counters; post_us the
     //! stretch from `from` (the engine thread: execute()'s return; the worker: its entry).
-    void note_head(BlockPipeline::Outcome& o, bool detail,
+    void note_head(BlockPipeline::Outcome& o,
                    std::chrono::steady_clock::time_point from,
                    const std::function<void(const BlockPipeline::Outcome&)>& observer, uint32_t& post_us);
     //! A VALID block's tail: the pool's marks for its included transactions, the settled

@@ -172,8 +172,6 @@ class WarmRecorder {
     // The hook's side (warm_note / warm_miss below).
     void take(std::vector<WarmNote>&& v);
     void miss(const WarmKey& k) noexcept;
-    //! The map ranked as dump() writes it (score desc), at most max_rows: the refill's source after a wipe.
-    std::vector<std::pair<WarmNote, float>> ranked(size_t max_rows = SIZE_MAX);
     uint64_t gen() const noexcept { return gen_; }
 
     // Driven by the threads; public for tests.

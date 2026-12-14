@@ -1,9 +1,9 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! --log-detail's fault attribution (plan 4 item 7, plan 5 idea 0): one block's worker run-queue
+//! the fault attribution (plan 4 item 7, plan 5 idea 0): one block's worker run-queue
 //! wait, the container cgroup's io.stat reads and memory.stat reclaim, its memory.pressure stall
-//! time, and the store device's disk statistics. Nothing is read with the flag off.
+//! time, and the store device's disk statistics.
 
 #pragma once
 

@@ -2675,7 +2675,7 @@ TEST_CASE("the flat cache dumps and loads through the pipeline: the commit windo
     REQUIRE(br.account(addr(302), held) == Hit::kPresent);
     CHECK(held.balance == intx::uint256{4} * 1'000'000'000);
     // What the older blocks wrote is in the database, not necessarily in this
-    // dump: without --cache-write-through an async commit's tag moves at the
+    // dump: an async commit's tag moves at the
     // commit, so the next block's refresh_head() re-tags a cold cache and the
     // dump carries the last block's reads only. A miss here reads the
     // database, which is the truth either way.
@@ -4249,10 +4249,10 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
     CHECK(st_acc <= of_acc);
 }
 
-TEST_CASE("The --log-detail attribution: tclass, the awaited capture, the cold reads, the cgroup",
+TEST_CASE("The VALID line's attribution: tclass, the awaited capture, the cold reads, the cgroup",
           "[node][pipeline][engine][meter]") {
-    // --log-detail on (the default): the line carries the four attribution members
-    // (redesign-r2-io.md §1.7.1-4) before "us", and none of them with the flag off. The
+    // The line carries the four attribution members
+    // (redesign-r2-io.md §1.7.1-4) before "us". The
     // classes run beside each other, so each class's own sums are bounded by the block's
     // wall (a class's tasks are its threads' disjoint slices, and a thread's slice is
     // inside the block); the small block's warm class can have more threads than work,
@@ -5195,7 +5195,7 @@ TEST_CASE("fa meter: a fallback block's window is the whole outer execute, its r
 
 TEST_CASE("poolsplit: the block's transactions and their spec-run figures split by the pool's warmed marks",
           "[node][pipeline][engine][pool][meter]") {
-    // --log-detail (§1.7.5): the pipeline takes the pool's per-transaction warmed marks
+    // §1.7.5: the pipeline takes the pool's per-transaction warmed marks
     // and splits the block's transactions, and the runs' own faults and cold-read waits,
     // into the class the pool had pre-executed and the one it had not. The engine's line
     // prints the object only where the pool gave the marks.

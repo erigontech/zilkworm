@@ -284,7 +284,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
 
 #ifdef HOST_EXEC
     const auto t_walk0 = std::chrono::steady_clock::now();
-    // --log-detail: the storage folds' split over s_walk + s_fin (StorMeter), the deferred workers' summed in finish_folds.
+    // the storage folds' split over s_walk + s_fin (StorMeter), the deferred workers' summed in finish_folds.
     ::zilkworm::StorMeter::Scope stor_meter_scope{stor_meter_};
     uint32_t stor_inline{0};  //!< storage tries folded here in the walk (not deferred)
 #endif
@@ -773,7 +773,7 @@ RootCheckResult RootChecker::check(BlockHeader& header, evmc_revision rev) {
         out.us.s_fin = d(t_fin0, t_fin1);
         out.us.s_post = d(t_fin1, t_acc0);
     }
-    // --log-detail: the account fold's split, this thread and (in the parts) the workers'.
+    // the account fold's split, this thread and (in the parts) the workers'.
     ::zilkworm::AcctMeter::Scope acct_meter_scope{acct_meter_};
 #endif
     // acc_updates already sorted: merge of two sorted hash sequences.

@@ -35,7 +35,7 @@ std::optional<uint64_t> parse_read_bytes(std::string_view io_text) noexcept;
 //! Calling thread's IO to the idle class, so critical-path reads beat commit writes. Best effort.
 void lower_io_priority() noexcept;
 
-//! --log-detail: one reading of the process's cgroup memory.stat and pressure files; !ok = fields meaningless.
+//! one reading of the process's cgroup memory.stat and pressure files; !ok = fields meaningless.
 struct CgroupSample {
     bool ok{false};
     uint64_t workingset_refault_file{0}, pgsteal{0}, file{0}, pgmajfault{0};

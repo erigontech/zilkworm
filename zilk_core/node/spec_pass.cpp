@@ -94,7 +94,7 @@ bool SpecPass::launch_respec(silkworm::RespecRun& run) {
                     DbHostBackend be{db, *rt};
                     be.set_detail(true);
                     be.set_static(&stat_bloom);
-                    // --log-detail (§1.7.3): the task's cold-read histogram joins the block's
+                    // §1.7.3: the task's cold-read histogram joins the block's
                     // on every way out (the backend is one task's own).
                     struct HistJoin {
                         DbHostBackend& be;
@@ -320,9 +320,9 @@ void SpecPass::worker(unsigned t) {
             DbHostBackend be{db, *rt};
             be.set_detail(true);
             be.set_static(&stat_bloom);
-            // --log-detail (§1.7.3): the worker's cold-read histogram joins the block's on
+            // §1.7.3: the worker's cold-read histogram joins the block's on
             // every way out of the try block, the early returns included. Nothing is
-            // summed without the flag (the backend never counted).
+            // summed with detail off (the backend never counted).
             struct HistJoin {
                 DbHostBackend& be;
                 MissHistTotals& t;
@@ -471,13 +471,13 @@ void SpecPass::worker(unsigned t) {
                 // the probe that stands in for its cost, so that a test's slow transaction is one the
                 // serial pass waits for, and one a test throws away is one it stops waiting for
                 // (unqueue clears the mark).
-                // --log-detail (§1.7.1): the run's own faults and off-CPU time, one sample
+                // §1.7.1: the run's own faults and off-CPU time, one sample
                 // pair per transaction run, to the first run's class -- or to the race's
                 // when it begins after the serial pass has been released, which is what
                 // makes it a race execution. The test probe above stands in for the
                 // transaction's cost, so it is inside the meter.
                 const TaskMeter tm{pass_started.load(std::memory_order_relaxed) ? &k_race : &k_spec};
-                // --log-detail (§1.7.2): the same run's figures for the awaited capture --
+                // §1.7.2: the same run's figures for the awaited capture --
                 // the entry samples are the meter's, and the run's cold reads are taken
                 // from the meter's own brackets, which carry no meter (the ReadStats
                 // windows cover the meter too). Written into the slot before publish(i);
@@ -490,7 +490,7 @@ void SpecPass::worker(unsigned t) {
                 if (capture) {
                     auto& slot = reuse_table->slot(i);
                     proc->set_capture(&slot);
-                    // --log-detail (plan 6 idea 0): the run's live read count, for the serial pass's top-nocap rows.
+                    // plan 6 idea 0: the run's live read count, for the serial pass's top-nocap rows.
                     if (meas_tx) slot.reads_ptr = reuse_table->reads(i);
                 }
                 const auto& txn = block.transactions[i];
@@ -499,7 +499,7 @@ void SpecPass::worker(unsigned t) {
                 const uint64_t queued0 = scouting ? scout_be->queued_total() : 0;
                 if (scouting) scout_be->begin_run();
                 const auto t_s0 = clock::now();
-                // --log-detail race meter: the run's start, us after the launch, for the serial pass's rows.
+                // race meter: the run's start, us after the launch, for the serial pass's rows.
                 if (meas_tx) {
                     reuse_table->note_run_start(i, static_cast<uint64_t>(std::max<int64_t>(
                         0, std::chrono::duration_cast<std::chrono::microseconds>(t_s0 - t_launch0).count())));
@@ -513,7 +513,7 @@ void SpecPass::worker(unsigned t) {
                 be.set_cold_log(nullptr);
                 if (!scouting && ran) used += r.cumulative_gas_used - gas0;
                 if (scouting) {
-                    // --log-detail (plan 6 idea 0): the keys this transaction's scout run queued.
+                    // plan 6 idea 0: the keys this transaction's scout run queued.
                     if (reuse_table) {
                         reuse_table->note_scout_keys(i, static_cast<uint32_t>(
                             std::min<uint64_t>(scout_be->queued_total() - queued0, UINT32_MAX)));
@@ -786,7 +786,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         for (const auto& c : plan.in_claim_order()) {
             for (const size_t i : plan.indices(c)) reuse_table->queue(i);
         }
-        // --log-detail (plan 6 idea 0): each transaction's place in its chain, the left-out ones' as well. The serial
+        // plan 6 idea 0: each transaction's place in its chain, the left-out ones' as well. The serial
         // pass reads it into the no-capture rows, which print on the detail line only (serial_parts_json).
         {
             auto note_places = [&](std::span<const SpecChains::Chain> chains, bool over_cap) {
@@ -827,14 +827,13 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     spec_slots.resize(W);
     if (shared_warm) {
         warm_width = cfg.warm_width;
-        const unsigned warm_w = warm_width;
-        warm_queue.emplace(spawned, W, &spec_cancel, warm_w);  // the written keys' paths: before the reply
+        warm_queue.emplace(spawned, W, &spec_cancel, warm_width);  // the written keys' paths: before the reply
         // --warm-reads: the read-only keys' paths, on their own queue. A width at or above the drainers binds nothing,
         // so late mode is 32-wide when the pool is larger; now-mode keeps warm_queue's geometry.
         late_class = warm_reads_late_for(cfg, block.header.number);
         if (late_class) warm_late.emplace(spawned, pool_threads.size(), &spec_cancel,
                                           kWarmLateWidth);
-        else warm_late.emplace(spawned, W, &spec_cancel, warm_w);  // now-mode: the one queue's width
+        else warm_late.emplace(spawned, W, &spec_cancel, warm_width);  // now-mode: the one queue's width
         // The arm is --warm-reads' own: armcheck pairs the flag's draws.
         if (cfg.warm_reads_late || cfg.warm_reads_random) out.warm_reads_arm = warm_reads_late_for(cfg, block.header.number);
     }
