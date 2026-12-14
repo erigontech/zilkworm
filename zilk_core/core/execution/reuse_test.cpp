@@ -731,8 +731,7 @@ bool ran_every_transaction(ValidationResult e) {
 //! captures (the keys the checks asked for), the witness (every read that reached the backend is a first touch, and the
 //! witness holds each once) and the counting backend (the reads each lap saw add up to all of them, and cost what the
 //! backend says). The laps must tile the loop: their times cannot add up to more than the loop took.
-void check_meter(const Pass& pass, const Block& block, const Captures& caps, const std::vector<size_t>& worker,
-                 const ReuseTable& table, const Run& run,
+void check_meter(const Pass& pass, const Block& block, const Captures& caps, const ReuseTable& table, const Run& run,
                  const ReadSet& witness, Problems& out) {
     const SerialStats& s = table.ser;
     const ReuseTable::Stats& st = table.stats;
@@ -1041,7 +1040,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
                     ", though the block is sealed with the plain run's outcome");
         }
         compare_receipts(plain.receipts, run.receipts, out);
-        check_meter(passes[p], block, caps, sc.worker, *table, run, reuse_reads, out);
+        check_meter(passes[p], block, caps, *table, run, reuse_reads, out);
         for (const auto& k : reads_only_in(plain_reads, reuse_reads)) out.add("witness lacks " + k);
         for (const auto& k : reads_only_in(reuse_reads, plain_reads)) verdicts[p].extra_reads += (verdicts[p].extra_reads.empty() ? "" : ", ") + k;
         // The BAL is built from the witness's read set and the diffs' addresses
@@ -2419,7 +2418,7 @@ TEST_CASE("Reuse: the written-set rule skips no read a worker predecessor answer
     const TxCapture& c2 = *v.caps[2];
     const auto at = std::find_if(c2.slots.begin(), c2.slots.end(), [](const auto& r) { return r.key == word(1); });
     REQUIRE(at != c2.slots.end());
-    const auto idx = static_cast<uint32_t>(c2.accounts.size() + (at - c2.slots.begin()));
+    const auto idx = static_cast<uint32_t>(c2.accounts.size() + static_cast<size_t>(at - c2.slots.begin()));
     CHECK(std::binary_search(c2.wset_dirty.begin(), c2.wset_dirty.end(), idx));
     CHECK(v.caps[0]->wset_dirty.empty());  // the first run on a fresh state reads the parent only
 }
