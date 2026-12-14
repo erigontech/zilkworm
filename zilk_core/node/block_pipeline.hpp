@@ -330,7 +330,7 @@ class BlockPipeline {
         bool cache_targeted_unwind{false};
         //! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from CapAdapt's
         //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
-        //! fixed cap): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
+        //! fixed 2000 us control): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
         CapMode exec_start_cap{CapMode::kFixed};
         //! --exec-start-cap adapt/adapt-ab: where the learner's table persists across restarts (the --cache-persist
         //! dir's cap-adapt.bin, which the CLI derives). Empty = no persistence.
