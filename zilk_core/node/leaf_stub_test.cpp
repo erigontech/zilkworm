@@ -44,14 +44,13 @@ struct TempDb {
         std::filesystem::remove(path, ec);
         std::filesystem::remove(path.string() + "-lck", ec);
     }
-    std::unique_ptr<HostDb> open(bool storage_stubs = false, bool verify = true) const {
+    std::unique_ptr<HostDb> open(bool storage_stubs = false) const {
         HostDb::Options o{};
         o.map_size = 256ull << 20;
         o.retention = 8;
         o.write_hash_nodes = false;
         o.stub_account_leaves = true;
         o.stub_storage_leaves = storage_stubs;
-        o.verify_stub_reads = verify;
         auto db = HostDb::open(path, o);
         REQUIRE(db.has_value());
         return std::move(*db);
@@ -662,7 +661,6 @@ TEST_CASE("HostDb with an extent region: account-trie rows below k live in the r
         o.retention = 8;
         o.write_hash_nodes = false;
         o.stub_account_leaves = true;
-        o.verify_stub_reads = true;
         o.extent_dir = edir;
         o.extent_k = 1;  // every row with a path of one nibble or more
         o.extent_checkpoint_every = 2;

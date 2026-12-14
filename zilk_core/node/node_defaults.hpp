@@ -45,7 +45,6 @@ inline constexpr bool kMdbxLifo = true;
 inline constexpr uint32_t kMdbxSyncEvery = 8;
 inline constexpr uint32_t kNodeCacheMb = 2048;
 inline constexpr uint32_t kFlatCacheMb = 2048;
-inline constexpr bool kVerifyStubReads = true;
 // Node A's feature switches (test1 2G config + fable1210c), result-identical by their reviews.
 inline constexpr bool kAcctFoldDeletes = true;
 inline constexpr bool kFoldParts = true;

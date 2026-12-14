@@ -472,7 +472,7 @@ class HeldBlock {
 //! The certain readers' threads (--p4-certain, --spec-scout): 0 when neither is on.
 unsigned certain_readers(const BlockPipeline::Config& cfg) noexcept {
     if (cfg.spec_scout != BlockPipeline::Config::Scout::kOff) return std::max(4u, cfg.spec_scout_readers);
-    return cfg.p4_certain || cfg.p4_certain_random ? 4u : 0u;
+    return cfg.p4_certain ? 4u : 0u;
 }
 
 void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
@@ -494,7 +494,7 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     const unsigned early = cfg.early_storage_fold ? cfg.early_fold_threads : 0u;
     // --nocap-ahead: a thread that has walked keeps its reader slot for life (the txn ends, the slot stays its own).
     // Its threads take what the others leave; with none left the flag does nothing, and says so once.
-    if ((cfg.nocap_ahead || cfg.nocap_ahead_random) && cfg.nocap_ahead_threads > 0) {
+    if (cfg.nocap_ahead && cfg.nocap_ahead_threads > 0) {
         const unsigned used = pool + cfg.pool_prewarm_threads + asked_respec + early;
         const unsigned asked = cfg.nocap_ahead_threads;
         cfg.nocap_ahead_threads = std::min(asked, room > used ? room - used : 0u);
@@ -686,7 +686,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         const unsigned t = cfg_.respec_threads;
         respec_pool_ = std::make_unique<ThreadPool>(t);
     }
-    if ((cfg_.nocap_ahead || cfg_.nocap_ahead_random) && cfg_.nocap_ahead_threads > 0) {
+    if (cfg_.nocap_ahead && cfg_.nocap_ahead_threads > 0) {
         nocap_ahead_ = std::make_unique<NocapAhead>(cfg_.nocap_ahead_threads, cfg_.engine_cpu);
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.
@@ -1046,7 +1046,7 @@ FrontPass BlockPipeline::front_begin(std::vector<silkworm::Bytes>* raw_txs, uint
     st->block_number = block_number;
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
-    st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
+    st->certain = block_number != 0 && cfg_.p4_certain;
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
             .count(),
@@ -1098,7 +1098,7 @@ FrontPass BlockPipeline::front_stream_begin(size_t n, uint64_t block_number) {
     st->block_number = block_number;
     // A number is what the meters and the pool's skip set key on: without one (a test, a scan that
     // could not read it) nothing is issued.
-    st->certain = block_number != 0 && (cfg_.p4_certain || (cfg_.p4_certain_random && certain_arm(block_number)));
+    st->certain = block_number != 0 && cfg_.p4_certain;
     st->hex.resize(n);  // the feed's; the rest is sized on the driver (the txs' first touch faults pages in)
     st->born_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1436,16 +1436,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // --code-readahead: the block's arm, for every reader of the block (engine, workers, prefetch,
     // certain). Like the extent's, applied once the wait below has joined the previous commit and held
     // until the next block arms its own: that commit's after-reply reads follow their own block's draw.
-    const bool code_ra = block.header.number != 0 &&
-                          (cfg_.code_readahead || (cfg_.code_readahead_random && code_readahead_arm(block.header.number)));
-    if (cfg_.code_readahead || cfg_.code_readahead_random) out.code_ra_arm = code_ra;
-    // --extent-prefault: the block's arm, set once the wait below has joined the previous commit and held until the next block arms its own (the after-reply commit and late warm follow it).
-    const auto ext_pf = block.header.number != 0 && cfg_.extent_prefault_random
-                             ? static_cast<ExtentPrefault>(extent_prefault_arm(block.header.number))
-                             : cfg_.extent_prefault;
-    if (cfg_.extent_prefault != ExtentPrefault::kOn || cfg_.extent_prefault_random) {
-        out.extent_pf_arm = static_cast<uint8_t>(ext_pf);
-    }
+    const bool code_ra = block.header.number != 0 && cfg_.code_readahead;
+    if (cfg_.code_readahead) out.code_ra_arm = code_ra;
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;
@@ -1546,7 +1538,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // had absorbed it.)
     // The previous commit is joined: this block's advice arm and its meter start here.
     db_.reset_extent_meter();
-    db_.set_extent_prefault(ext_pf);
     db_.reset_code_ra_meter();
     db_.set_code_readahead(code_ra);
     const auto t_refresh = clock::now();
@@ -1857,7 +1848,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             front->wait();
             block.transactions = front->take_txs();
             out.us.front = static_cast<uint32_t>(std::max<int64_t>(0, front->wall_us()));
-            if (cfg_.p4_certain || cfg_.p4_certain_random) out.certain_arm = front->certain();
+            if (cfg_.p4_certain) out.certain_arm = front->certain();
         } else if (block.transactions.size() >= 2) {
             probe::hit(probe::kNoFront);
             const unsigned nthreads = std::min<unsigned>(
@@ -2098,8 +2089,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Declared after `held`: gone before the state it watches.
         std::optional<EarlyFolds> early;
         const bool early_rwo = plan.root_writes_only && !recorder_.over_budget();
-        const bool fold_warm =
-            cfg_.fold_warm || (cfg_.fold_warm_random && fold_warm_arm(block.header.number));
+        const bool fold_warm = cfg_.fold_warm;
         if (cfg_.early_storage_fold) {
             out.us.early_fold_mode = 2;  // asked for, not running
             const unsigned fold_threads_now =
@@ -2109,7 +2099,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 const TestHooks* const eth = cfg_.test_hooks;
                 const bool parts = cfg_.fold_parts_random ? fold_parts_arm(block.header.number) : cfg_.fold_parts;
                 if (cfg_.fold_parts || cfg_.fold_parts_random) out.fold_parts_arm = parts;
-                if (cfg_.fold_warm || cfg_.fold_warm_random) out.fold_warm_arm = fold_warm;
+                if (cfg_.fold_warm) out.fold_warm_arm = fold_warm;
                 early.emplace(EarlyFolds::Env{
                     *early_pool_,
                     [this, &node_cache, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay, node_cache); },

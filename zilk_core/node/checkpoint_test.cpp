@@ -179,7 +179,6 @@ HostDb::Options store_options() {
     o.map_size = 1024ull << 20;
     o.retention = 8;
     o.stub_storage_leaves = true;  // so storage leaves are stubs and PRES has every slot
-    o.verify_stub_reads = true;
     return o;
 }
 

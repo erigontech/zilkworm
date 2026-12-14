@@ -34,21 +34,15 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kFixedOffSalt, 0x9fb21c651e98df25ull) \
     X(kJobGasSalt, 0x2d358dccaa6c78a5ull) \
     X(kFoldPartsSalt, 0x9b05688c2b3e6c1full) \
-    X(kFoldWarmSalt, 0x3f84d5b5b5470917ull) \
     X(kRebaseAcctSalt, 0x2f8a3d5c14e9b067ull) \
-    X(kCertainSalt, 0x4b7a70e9b5b32944ull) \
     X(kScoutSalt, 0x61c8864680b583ebull) \
     X(kScoutBudgetSalt, 0x2545f4914f6cd917ull) \
-    X(kCodeReadaheadSalt, 0x6c6f3b1d9a0e4f27ull) \
-    X(kChainWarmSalt, 0x2f4a7c15d3e9b861ull) \
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
-    X(kExtentPrefaultSalt, 0x7e2a91c4b3d6508full) \
     X(kReadMemoSalt, 0x3a8f05c5d1b7e94dull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
-    X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
     X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
     X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
@@ -96,30 +90,16 @@ inline bool job_gas_used_arm(uint64_t block_number) noexcept { return (splitmix6
 inline bool rebase_acct_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kRebaseAcctSalt) & 1) != 0; }
 //! --fold-parts random: the block's arm (1 = large early folds run as parts).
 inline bool fold_parts_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFoldPartsSalt) & 1) != 0; }
-//! --fold-warm random: the block's arm (1 = a covered account's slots are warmed while its fold is not done).
-inline bool fold_warm_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFoldWarmSalt) & 1) != 0; }
-//! --p4-certain random: the block's arm (1 = its certain keys are read at arrival).
-inline bool certain_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kCertainSalt) & 1) != 0; }
 //! --spec-scout random: the block's arm (1 = non-pool chains scout first).
 inline bool scout_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kScoutSalt) & 1) != 0; }
 //! --scout-miss-budget random: the block's arm (1 = 16 budgeted reads, 0 = v1).
 inline bool scout_budget_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kScoutBudgetSalt) & 1) != 0;
 }
-//! --code-readahead random: the block's arm (1 = get_code advises the code value's pages).
-inline bool code_readahead_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kCodeReadaheadSalt) & 1) != 0;
-}
 //! --warm-reads random: the block's arm (1 = the read-only keys warm after the reply).
 inline bool warm_reads_late_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWarmReadsSalt) & 1) != 0;
 }
-//! --chain-warm random: the block's arm (1 = later txs of heavy chains run warm-only).
-inline bool chain_warm_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kChainWarmSalt) & 1) != 0;
-}
-//! --nocap-ahead random: the block's arm (1 = the transactions over the floor are walked).
-inline bool nocap_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAheadSalt) & 1) != 0; }
 //! --precompile-cache random: the block's arm (1 = cache used).
 inline bool precompile_cache_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kPrecompileCacheSalt) & 1) != 0;
@@ -140,10 +120,6 @@ inline bool payload_scan_arm(uint64_t request_counter) noexcept {
 //! --note-after-reply random: the block's arm (1 = the note runs after the reply).
 inline bool note_after_reply_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kNoteAfterSalt) & 1) != 0;
-}
-//! --extent-prefault random: the block's advice arm, 0 = off, 1 = on, 2 = slots (ExtentPrefault).
-inline uint8_t extent_prefault_arm(uint64_t block_number) noexcept {
-    return static_cast<uint8_t>(splitmix64(block_number ^ kExtentPrefaultSalt) % 3);
 }
 
 enum class Knob : uint8_t { Off, On, Random };

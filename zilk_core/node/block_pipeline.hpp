@@ -507,9 +507,9 @@ class BlockPipeline {
         //! VALID line fold_parts. Wins: random over fold_parts.
         bool fold_parts{false}, fold_parts_random{false};
         //! --fold-warm: the prefetch leaves a covered account's written slots out only when its early fold is done
-        //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. Random: per
-        //! block, VALID line fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
-        bool fold_warm{false}, fold_warm_random{false};
+        //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. VALID line
+        //! fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
+        bool fold_warm{false};  // test hook: the node always warms a started fold's slots (fold P5a)
         //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):
         //! both before the reply, as one queue did. late: the read-only queue waits and is drained after the reply, before
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
@@ -520,9 +520,9 @@ class BlockPipeline {
         bool rebase_acct{false}, rebase_acct_random{false};
         //! --p4-certain: the front pass hands the certain keys of the transactions the pool did not pre-execute
         //! -- senders, `to`s and their code, access lists, EIP-7702 targets -- to a small pool of readers that
-        //! runs beside execution, ahead of the workers (certain_prefetch.hpp). Random: per block, VALID line
-        //! `certain`, meters us.parts certain_{n,hit,us}. Needs --front-overlap.
-        bool p4_certain{false}, p4_certain_random{false};
+        //! runs beside execution, ahead of the workers (certain_prefetch.hpp). VALID line `certain`,
+        //! meters us.parts certain_{n,hit,us}. Needs --front-overlap.
+        bool p4_certain{false};  // test hook: the node always reads a block's certain keys (fold P5a)
         //! --spec-scout: a chain with a non-pool transaction runs first on a backend that never blocks -- a flat
         //! miss queues the key to the certain readers and answers a placeholder -- and a run that saw one is
         //! discarded and run again (spec_pass.cpp). Random: per block (VALID `scout`); auto: on while the EWMA of
@@ -537,24 +537,17 @@ class BlockPipeline {
         uint32_t spec_scout_miss_budget{0};
         bool spec_scout_miss_budget_random{false};
         //! --code-readahead: HostDb::get_code advices a code value's pages in one madvise when it crosses
-        //! a page, so the drive reads them together. Random: per block, VALID line `code_ra`,
-        //! meters us.parts code_ra_{n,pages}.
-        bool code_readahead{false}, code_readahead_random{false};
-        //! --extent-prefault: what a region lookup advises before its binary search -- on = the whole extent,
-        //! slots = the header page and the slot table, off = nothing. Random: per block, one of the three by
-        //! its number. VALID line `extent_prefault` 0/1/2 when not left unset; meters us.parts
-        //! ext_lookups/ext_willneed_kib.
-        ExtentPrefault extent_prefault{ExtentPrefault::kOn};
-        bool extent_prefault_random{false};
+        //! a page, so the drive reads them together. VALID line `code_ra`, meters us.parts code_ra_{n,pages}.
+        bool code_readahead{false};  // test hook: the node always readsaheads code (fold P5a)
         //! --chain-warm: each later tx (pos >= 1) of a chain whose later txs each declare >= chain_warm_min_gas and whose
         //! gas limits sum >= chain_warm_chain_gas also runs warm-only on an idle worker: pre-block state, sender nonce set
         //! to the tx's, balance raised to the tx's max cost if short; no capture, only cache fills read from the db.
-        //! Random: per block, VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
-        bool chain_warm{false}, chain_warm_random{false};
+        //! VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
+        bool chain_warm{false};  // test hook: the node always warms chains (fold P5a)
         //! --nocap-ahead: a transaction the serial pass runs with no capture (gas limit >= nocap_ahead_min_gas) is
         //! walked ahead on nocap_ahead_threads, one call frame per job (nocap_ahead.hpp). Cache fills only.
-        //! Random: per block, VALID line `nocap_ahead`, meters us.parts nocap_ahead_{txs,jobs,drop,reads,us}.
-        bool nocap_ahead{false}, nocap_ahead_random{false};
+        //! VALID line `nocap_ahead`, meters us.parts nocap_ahead_{txs,jobs,drop,reads,us}.
+        bool nocap_ahead{false};  // test hook: the node always walks ahead (fold P5a)
         unsigned nocap_ahead_threads{16};
         uint64_t nocap_ahead_min_gas{1'000'000};
         //! --precompile-cache: precompile calls priced >= precompile_cache_min_gas answered by input across blocks

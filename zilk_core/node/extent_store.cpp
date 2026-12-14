@@ -274,7 +274,6 @@ Result<std::unique_ptr<ExtentRegion>> ExtentRegion::open(const std::filesystem::
                                                          const Options& o) {
     std::unique_ptr<ExtentRegion> r{new ExtentRegion};
     r->opts_ = o;
-    r->prefault_mode_.store(static_cast<uint8_t>(o.prefault), std::memory_order_relaxed);
     if (o.prefix_nibbles == 0 || o.prefix_nibbles > 8) return std::unexpected(Error::kBadPayload);
     if (auto x = r->open_files_(dir, name); !x) return std::unexpected(x.error());
     return r;
@@ -444,22 +443,9 @@ Result<void> ExtentRegion::wal_append_(ByteView rec) {
 
 void ExtentRegion::advise_(const uint8_t* ext, uint8_t cls, bool count) const noexcept {
     if (count) lookups_.fetch_add(1, std::memory_order_relaxed);
-    const auto mode = prefault_mode_.load(std::memory_order_relaxed);
-    if (mode == static_cast<uint8_t>(ExtentPrefault::kOff)) return;
     const size_t sz = extent_size_(cls);
-    if (mode == static_cast<uint8_t>(ExtentPrefault::kOn)) {
-        ::madvise(const_cast<uint8_t*>(ext), sz, MADV_WILLNEED);
-        if (count) willneed_bytes_.fetch_add(sz, std::memory_order_relaxed);
-        return;
-    }
-    // slots: the header page and the slot table the binary search probes (nrec is u16, so <= 256 KiB); the header is advised before its first touch.
-    const size_t head = std::min<size_t>(kHeader, sz);
-    ::madvise(const_cast<uint8_t*>(ext), head, MADV_WILLNEED);
-    const auto* h = reinterpret_cast<const Header*>(ext);
-    const size_t room = sz - head;
-    const size_t slots = h->magic == kExtMagic ? std::min<size_t>(kSlot * h->nrec, room) : 0;
-    if (slots != 0) ::madvise(const_cast<uint8_t*>(ext) + sz - slots, slots, MADV_WILLNEED);
-    if (count) willneed_bytes_.fetch_add(head + slots, std::memory_order_relaxed);
+    ::madvise(const_cast<uint8_t*>(ext), sz, MADV_WILLNEED);
+    if (count) willneed_bytes_.fetch_add(sz, std::memory_order_relaxed);
 }
 
 std::optional<ByteView> ExtentRegion::get(std::span<const uint8_t> path) const noexcept {

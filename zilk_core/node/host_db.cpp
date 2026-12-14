@@ -458,7 +458,6 @@ const char* HostDb::unsupported_option(StoreLayout l, const Options& o) noexcept
     const LayoutCaps c = caps_of(l);
     if (!c.extent && !o.extent_dir.empty()) return "--extent-dir";
     if (!c.stubs && o.stub_storage_leaves) return "--stub-storage-leaves";
-    if (!c.stubs && o.verify_stub_reads) return "--verify-stub-reads";
     return nullptr;  // --no-hash-nodes on a layout without the table is a no-op, not a refusal
 }
 
@@ -601,7 +600,6 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
         // region opens read-only too, so its close checkpoint has nothing to
         // do (and cannot run).
         eo.read_only = opts.read_only || opts.never_commit;
-        eo.prefault = opts.extent_prefault;
         eo.committed_tag = db->extent_seq_.load(std::memory_order_relaxed);
         // A weak head kept after a same-boot crash must be steady before recovery redoes past it and checkpoints.
         if (!eo.read_only) {
@@ -1891,7 +1889,7 @@ std::optional<ByteView> HostDb::synthesize_(const Txn& t, const evmc::bytes32& o
         return std::nullopt;
     }
     ++st_reads_;
-    if (opts_.verify_stub_reads) {
+    {
         const auto got = std::bit_cast<evmc::bytes32>(::silkworm::keccak256(ByteView{out, n}));
         if (!node_hash_matches(h, got)) {
             ++st_hash_bad_;

@@ -128,7 +128,6 @@ class HostDb {
         //! Recompute keccak over every synthesized leaf and count a mismatch
         //! in stub_stats().stub_hash_bad. Checks the flat row against the trie
         //! on every read; for tests and the converter, not the hot path.
-        bool verify_stub_reads{false};
         //! Extent region for the account trie below depth k (extent_store.hpp,
         //! disk report §4). Empty: the whole trie lives in nodes_p. A store
         //! records in its meta whether it was split (Meta::extent_k), and an
@@ -139,7 +138,6 @@ class HostDb {
         //! Region checkpoint (fsync, directory, log truncation) every this
         //! many committed batches.
         uint32_t extent_checkpoint_every{64};
-        ExtentPrefault extent_prefault{ExtentPrefault::kOn};
         //! Layout of a fresh store (store_layout.hpp).
         StoreLayout schema{StoreLayout::kSchema3};
     };
@@ -431,10 +429,6 @@ class HostDb {
     //! The extent region, when the store is split (Options::extent_dir).
     const ExtentRegion* extent_region() const noexcept { return region_.get(); }
     uint8_t extent_k() const noexcept { return extent_k_; }
-    //! --extent-prefault: the region's advice arm, armed per block; reads on any thread see the arm.
-    void set_extent_prefault(ExtentPrefault m) noexcept {
-        if (region_ != nullptr) region_->set_prefault_mode(m);
-    }
     //! The block's lookups and the bytes their advises named (us.parts ext_lookups/ext_willneed_kib).
     void reset_extent_meter() noexcept {
         if (region_ != nullptr) region_->reset_meter();
@@ -457,7 +451,7 @@ class HostDb {
         uint64_t leaves_probed{0};            //!< preimages found by probing the row's children
         uint64_t stub_reads{0};               //!< get_node_at calls that synthesized
         uint64_t stub_unresolved{0};          //!< a stub whose flat row is missing: data fault
-        uint64_t stub_hash_bad{0};            //!< verify_stub_reads: synthesized RLP ≠ stored hash
+        uint64_t stub_hash_bad{0};            //!< a synthesized leaf's RLP ≠ its stored hash (refused)
         uint64_t faults_by_site[4]{};         //!< unresolved + hash_bad, by ReadSite
     };
     StubStats stub_stats() const noexcept;
