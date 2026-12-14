@@ -350,11 +350,13 @@ void ExecutionProcessor::run_message_ahead(const Transaction& txn, const evmc_me
     evmone::state::run_message_ahead(view, evm1_block_, hashes, tx, revision(), vm_, msg, hook);
 }
 
-void ExecutionProcessor::wset_first(SerialStats::Wset& w, char kind, const evmc::address& a) const noexcept {
+void ExecutionProcessor::wset_first(SerialStats::Wset& w, char kind, const evmc::address& a,
+                                    const evmc::bytes32& k) const noexcept {
     if (w.first_tx != UINT32_MAX) return;
     w.first_tx = access_index_ - 1;
     w.first_kind = kind;
     w.first_addr = a;
+    w.first_key = k;
 }
 
 bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why,
@@ -421,7 +423,7 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
         wclock.at(e);
         if (direct_.peek_storage(s.addr, s.key) != s.value) {
             wclock.failed(e);
-            if (e) wset_first(*ws, 'S', s.addr);
+            if (e) wset_first(*ws, 'S', s.addr, s.key);
             return fail('S', s.addr, "slot");
         }
         wclock.held(e);

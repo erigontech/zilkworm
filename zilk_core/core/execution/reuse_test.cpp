@@ -731,7 +731,8 @@ bool ran_every_transaction(ValidationResult e) {
 //! captures (the keys the checks asked for), the witness (every read that reached the backend is a first touch, and the
 //! witness holds each once) and the counting backend (the reads each lap saw add up to all of them, and cost what the
 //! backend says). The laps must tile the loop: their times cannot add up to more than the loop took.
-void check_meter(const Pass& pass, const Block& block, const Captures& caps, const ReuseTable& table, const Run& run,
+void check_meter(const Pass& pass, const Block& block, const Captures& caps, const std::vector<size_t>& worker,
+                 const ReuseTable& table, const Run& run,
                  const ReadSet& witness, Problems& out) {
     const SerialStats& s = table.ser;
     const ReuseTable::Stats& st = table.stats;
@@ -823,12 +824,20 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
         std::string by;
         for (size_t j = 0; j < w.first_tx && j < caps.size(); ++j) {
             if (!caps[j]) continue;
-            for (const auto& m : caps[j]->diff.modified_accounts)
-                if (m.addr == w.first_addr) by += " " + std::to_string(j);
+            for (const auto& m : caps[j]->diff.modified_accounts) {
+                if (m.addr != w.first_addr) continue;
+                by += " " + std::to_string(j) + "/w" + std::to_string(j < worker.size() ? worker[j] : 99);
+                for (const auto& [k, v] : m.modified_storage)
+                    if (w.first_kind == 'S' && k == w.first_key) by += "(slot)";
+            }
+            for (const auto& d : caps[j]->diff.deleted_accounts)
+                if (d == w.first_addr) by += " " + std::to_string(j) + "(deleted)";
         }
         out.add("meter: wset first-capture disagreements " + std::to_string(w.disagree - w.disagree_r) + ": tx " +
                 std::to_string(w.first_tx) + " " + w.first_kind + " " + hex(w.first_addr) +
-                ", earlier captures writing it:" + by);
+                (w.first_kind == 'S' ? " key " + hex(w.first_key) : std::string{}) + ", earlier captures writing it:" + by +
+                "; tx worker w" + std::to_string(w.first_tx < worker.size() ? worker[w.first_tx] : 99) +
+                "; conflicted " + std::to_string(table.stats.conflict) + " first " + std::to_string(table.stats.first_conflict));
     }
     if (st.conflict == 0 && !r2) {
         expect("account keys, no check failed", s.keys[BackendReads::kAccount], accounts);
@@ -1047,7 +1056,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
                     ", though the block is sealed with the plain run's outcome");
         }
         compare_receipts(plain.receipts, run.receipts, out);
-        check_meter(passes[p], block, caps, *table, run, reuse_reads, out);
+        check_meter(passes[p], block, caps, sc.worker, *table, run, reuse_reads, out);
         for (const auto& k : reads_only_in(plain_reads, reuse_reads)) out.add("witness lacks " + k);
         for (const auto& k : reads_only_in(reuse_reads, plain_reads)) verdicts[p].extra_reads += (verdicts[p].extra_reads.empty() ? "" : ", ") + k;
         // The BAL is built from the witness's read set and the diffs' addresses

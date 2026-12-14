@@ -186,7 +186,7 @@ class ExecutionProcessor {
     //! nonces), else the first key only one of them read: a witness gap.
     static std::string compare_reads(const TxCapture& real, const TxCapture& spec);
     //! Notes the block's first written-set disagreement (SerialStats::Wset).
-    void wset_first(SerialStats::Wset& w, char kind, const evmc::address& a) const noexcept;
+    void wset_first(SerialStats::Wset& w, char kind, const evmc::address& a, const evmc::bytes32& k = {}) const noexcept;
 
 #endif
 

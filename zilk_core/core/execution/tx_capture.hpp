@@ -307,6 +307,7 @@ struct alignas(64) SerialStats {
         uint32_t first_tx{UINT32_MAX};  //!< the first disagreement: tx index, 'A'/'S', address
         char first_kind{0};
         evmc::address first_addr{};
+        evmc::bytes32 first_key{};
     } wset;
     //! The backend's counters, if the owner of the state can give them: sampled at the edge of every lap.
     BackendReads (*probe)(const void* ctx) noexcept = nullptr;
