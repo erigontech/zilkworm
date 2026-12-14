@@ -412,6 +412,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "sum >= 8M (the record's; WIN -3.4% mean on node A)"},
     {"--chain-warm-min-gas", "#", nullptr, "the chain's gas floor is the record's 1000000"},
     {"--chain-warm-chain-gas", "#", nullptr, "the chain's gas sum is the record's 8000000"},
+    {"--prefetch-skip-warmed", "on,off", nullptr,
+     "the trie-path prefetch always skips the paths the shared warming walked (on; pf_skip on the VALID line)"},
     {"--p4-certain", "on,off,random", nullptr,
      "a block's certain keys are always read at arrival on the certain readers (default on; needs --front-overlap)"},
     {"--fold-warm", "on,off,random", nullptr,
@@ -690,11 +692,6 @@ void usage() {
         "                         split a block that deletes an account too (each part\n"
         "                         makes the serial seek; any other shape falls back).\n"
         "                         on (the default); VALID acct_fold_why, acct_fold_dels\n"
-        "  --prefetch-skip-warmed <on|off>\n"
-        "                         the trie-path prefetch after the speculative pass skips\n"
-        "                         the paths the shared warming already walked into the\n"
-        "                         node cache (only when it walked every path it was\n"
-        "                         given). on (the default); pf_skip on the VALID line\n"
         "  --modexp-kernel <auto|portable|adx|ifma>\n"
         "                         MODEXP's x86 kernel cap (default auto: the best the CPU\n"
         "                         has; portable = evmone's intx code); for A/B runs\n"
@@ -1381,12 +1378,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--mdbx-sync-every") { if (!num("--mdbx-sync-every", mdbx_sync_every, 0, kAnyValue)) return 2; }
-        else if (a == "--prefetch-skip-warmed") {
-            const std::string v = next("--prefetch-skip-warmed");
-            if (v == "on") prefetch_skip_warmed = true;
-            else if (v == "off") prefetch_skip_warmed = false;
-            else { std::fprintf(stderr, "--prefetch-skip-warmed: on or off\n"); return 2; }
-        }
         else if (a == "--respec") {
             const std::string v = next("--respec");
             if (v == "off") respec = false;
