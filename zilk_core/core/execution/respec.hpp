@@ -110,6 +110,7 @@
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/execution/task_meter.hpp>  // ClassMeter, TaskMeter (§1.7.1)
 #include <zilk_core/core/execution/tx_capture.hpp>
+#include <zilk_core/core/execution/written_set.hpp>
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
 #include <zilk_core/core/state_zz/direct_state.hpp>
@@ -950,7 +951,12 @@ class RespecOverlay final : public zilkworm::HostBackend {
     void at(uint32_t tx) noexcept {
         index_ = tx;
         unserved_ = false;
+        from_map_.clear();
+        map_lost_ = false;
     }
+    //! Since at(): what the map (not the parent) answered; `lost`: a key could not be noted.
+    const WrittenSet& from_map() const noexcept { return from_map_; }
+    bool map_lost() const noexcept { return map_lost_; }
     //! Since at(): the overlay was asked for the account or the code of a code hash that it could not give.
     bool unserved() const noexcept { return unserved_; }
 
@@ -964,6 +970,7 @@ class RespecOverlay final : public zilkworm::HostBackend {
             }
             return true;
         }
+        note_map([&] { from_map_.note_account(addr); });
         if (!s.exists) return false;
         if (!servable(s.code_hash.bytes)) {
             unserved_ = true;
@@ -980,6 +987,7 @@ class RespecOverlay final : public zilkworm::HostBackend {
     bool get_storage(const evmc::address& addr, const evmc::bytes32& key, evmc::bytes32& out) const noexcept override {
         evmc::bytes32 v;
         if (!map_.slot_before(addr, key, index_, v)) return inner_.get_storage(addr, key, out);
+        note_map([&] { from_map_.note_slot(addr, key); });
         out = v;
         return !evmc::is_zero(v);
     }
@@ -1018,10 +1026,21 @@ class RespecOverlay final : public zilkworm::HostBackend {
         return h == evmone::state::Account::EMPTY_CODE_HASH || !code_of(h, nullptr).empty();
     }
 
+    template <class F>
+    void note_map(F f) const noexcept {
+        try {
+            f();
+        } catch (...) {
+            map_lost_ = true;
+        }
+    }
+
     const zilkworm::HostBackend& inner_;
     const VersionMap& map_;
     uint32_t index_{0};
     mutable bool unserved_{false};
+    mutable WrittenSet from_map_;
+    mutable bool map_lost_{false};
     mutable std::unordered_map<evmc::bytes32, ByteView, respec_detail::Hash> served_;
 };
 
@@ -1065,6 +1084,7 @@ class RespecWorker {
         if (!proc_) return false;  // an EVM that could not be made anew (below) leaves the worker with nothing to run on
         overlay_.at(index);
         state_.reset_for_block();
+        if (proc_) proc_->wset_reset();
         if (protocol::validate_transaction(txn, state_, gas_limit_) != ValidationResult::kOk) return false;
         if (overlay_.unserved()) return false;  // the sender, or what validation read, could not be shown
         // §1.7.1: the capture run is the re-speculation's task; one sample pair per run.
@@ -1081,10 +1101,43 @@ class RespecWorker {
             proc_.emplace(block_, *rules_, state_, chain_);
             return false;
         }
+        mark_map_reads(cap);
         return true;
     }
 
   private:
+    //! The capture's reads the map answered join wset_dirty (ascending, no repeats).
+    void mark_map_reads(TxCapture& cap) const noexcept {
+        if (overlay_.map_lost()) {
+            cap.wset_unknown = true;
+            return;
+        }
+        const WrittenSet& m = overlay_.from_map();
+        if (m.empty()) return;
+        try {
+            const size_t before = cap.wset_dirty.size();
+            uint32_t i = 0;
+            for (const auto& r : cap.accounts) {
+                if (m.account(r.addr)) cap.wset_dirty.push_back(i);
+                ++i;
+            }
+            for (const auto& s : cap.slots) {
+                if (m.slot(s.addr, s.key)) cap.wset_dirty.push_back(i);
+                ++i;
+            }
+            for (const auto& a : cap.codes) {
+                if (m.account(a)) cap.wset_dirty.push_back(i);
+                ++i;
+            }
+            if (before != 0 && cap.wset_dirty.size() != before) {
+                std::sort(cap.wset_dirty.begin(), cap.wset_dirty.end());
+                cap.wset_dirty.erase(std::unique(cap.wset_dirty.begin(), cap.wset_dirty.end()), cap.wset_dirty.end());
+            }
+        } catch (...) {
+            cap.wset_unknown = true;
+        }
+    }
+
     struct NullSink final : zilkworm::WitnessSink {
         void note_account(const evmc::address&, const zilkworm::Account&) noexcept override {}
         void note_absent_account(const evmc::address&) noexcept override {}

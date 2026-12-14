@@ -819,17 +819,10 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
     expect("wset keys", w.keys, uint64_t{s.keys[BackendReads::kAccount]} + s.keys[BackendReads::kSlot] + s.keys[BackendReads::kCode]);
     expect("wset eligible", w.elig, uint64_t{w.skip_ok} + w.disagree);
     at_most("wset round disagreements", w.disagree_r, w.disagree);
-    // A first-capture disagreement needs a key an earlier capture of the same worker wrote (worker state persists).
-    if (!pass.tamper && w.disagree > w.disagree_r && w.first_tx < caps.size()) {
-        bool same_worker_wrote = false;
-        for (size_t j = 0; j < caps.size(); ++j) {
-            if (j == w.first_tx || !caps[j] || j >= worker.size() || worker[j] != worker[w.first_tx]) continue;
-            for (const auto& m : caps[j]->diff.modified_accounts)
-                same_worker_wrote |= m.addr == w.first_addr;
-            for (const auto& d : caps[j]->diff.deleted_accounts) same_worker_wrote |= d == w.first_addr;
-        }
-        if (!same_worker_wrote) out.add("meter: wset disagreement at tx " + std::to_string(w.first_tx) + " " + hex(w.first_addr) +
-                                        " that no capture of its worker wrote");
+    if (!pass.tamper && w.disagree != 0) {
+        out.add("meter: wset disagreements " + std::to_string(w.disagree) + " (" + std::to_string(w.disagree_r) +
+                " not first captures), the first at tx " + std::to_string(w.first_tx) + " " + w.first_kind + " " +
+                hex(w.first_addr) + (w.first_kind == 'S' ? " key " + hex(w.first_key) : std::string{}));
     }
     if (st.conflict == 0 && !r2) {
         expect("account keys, no check failed", s.keys[BackendReads::kAccount], accounts);
@@ -2390,9 +2383,8 @@ TEST_CASE("Reuse: the written-set shadow counts an unwritten key whose compare f
     CHECK(v.ser.wset.elig == v.ser.wset.skip_ok + 1);
 }
 
-//! The written-set rule's blind spot: a worker's state persists, so tx2's capture read what tx1's capture wrote on the same
-//! worker; tx1's capture fails (tx0 set the gate) and its real run does not write slot 1, so nothing the pass applied wrote it.
-TEST_CASE("Reuse: the written-set shadow disagrees on a worker predecessor's write", "[execution][reuse][directed][meter]") {
+//! tx0 sets the gate's slot 0; tx1 writes slot 1 only while slot 0 is 0; tx2 copies slot 1 to slot 2.
+Scenario gate_case(size_t tx2_worker) {
     Scenario sc;
     sc.name = "written-set rule: a worker predecessor's write";
     const address gate = addr_of(10);
@@ -2411,15 +2403,57 @@ TEST_CASE("Reuse: the written-set shadow disagrees on a worker predecessor's wri
     sc.parent[gate] = contract(a.build());
     sc.add({.from = addr_of(1), .to = gate, .data = bytes_of({1}), .worker = 0});
     sc.add({.from = addr_of(30), .to = gate, .worker = 1});
-    sc.add({.from = addr_of(31), .to = gate, .value = 1, .worker = 1});
-    const Verdict v = check(sc, Pass{.keep_captures = true});
+    sc.add({.from = addr_of(31), .to = gate, .value = 1, .worker = tx2_worker});
+    return sc;
+}
+
+//! A worker's state persists: tx2's capture read slot 1 as tx1's capture (same worker) wrote it. tx1's capture fails (tx0
+//! set the gate) and its real run leaves slot 1 alone, so no applied tx wrote it: only wset_dirty keeps the rule right.
+TEST_CASE("Reuse: the written-set rule skips no read a worker predecessor answered", "[execution][reuse][directed][meter]") {
+    const Verdict v = check(gate_case(1), Pass{.keep_captures = true});
     REQUIRE_FALSE(v.skipped);
     CHECK(v.problems.empty());
     CHECK(v.stats.conflict == 2);
-    CHECK(v.ser.wset.disagree == 1);
-    CHECK(v.ser.wset.first_tx == 2);
-    CHECK(v.ser.wset.first_kind == 'S');
-    CHECK(v.ser.wset.first_key == word(1));
+    CHECK(v.ser.wset.disagree == 0);
+    REQUIRE(v.caps[2].has_value());
+    const TxCapture& c2 = *v.caps[2];
+    const auto at = std::find_if(c2.slots.begin(), c2.slots.end(), [](const auto& r) { return r.key == word(1); });
+    REQUIRE(at != c2.slots.end());
+    const auto idx = static_cast<uint32_t>(c2.accounts.size() + (at - c2.slots.begin()));
+    CHECK(std::binary_search(c2.wset_dirty.begin(), c2.wset_dirty.end(), idx));
+    CHECK(v.caps[0]->wset_dirty.empty());  // the first run on a fresh state reads the parent only
+}
+
+//! The pass-ahead walker runs tx2 over the map, which holds tx1's first capture's slot 1 = 1; the pass's tx1 writes no slot 1.
+//! The ahead capture's read is the map's (wset_dirty), so its failing compare is not one the rule would have skipped.
+TEST_CASE("Reuse: the written-set rule skips no read the respec map answered (pass-ahead)", "[execution][reuse][directed][meter][pa]") {
+    const Scenario sc = gate_case(2);
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures caps = speculate(backend, sc, block, *rules);
+    const auto table = table_of(caps, Mode::kApply);
+    silkworm::RespecRun run{*table, block, /*round3=*/false, /*late=*/false, /*map3_async=*/false, false};
+    run.plan();
+    table->enable_ahead();
+    {
+        RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+        REQUIRE(table->claim_ahead(2));
+        TxCapture& cap = table->slot_ahead(2);
+        const bool made = worker.run(2, block.transactions[2], cap);
+        REQUIRE(made);
+        CHECK_FALSE(cap.wset_dirty.empty());
+        REQUIRE(table->publish_ahead(2, made));
+    }
+    run.finish();
+    Run got = run_block(backend, block, *rules, table.get());
+    CHECK(got.err == ValidationResult::kOk);
+    CHECK(table->ahead.failed == 1);  // the map's slot 1 was not the pass's
+    CHECK(table->ser.wset.disagree == 0);
+    CHECK(table->ser.wset.keys > 0);
 }
 
 TEST_CASE("WrittenSet: accounts, slots and wiped storage", "[execution][reuse]") {

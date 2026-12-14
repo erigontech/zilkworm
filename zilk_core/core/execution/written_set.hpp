@@ -18,6 +18,7 @@ class WrittenSet {
     void clear() noexcept {
         if (n_ != 0) std::memset(t_.data(), 0, t_.size() * sizeof(uint64_t));
         n_ = 0;
+        wiped_ = false;
     }
     void note(const evmone::state::StateDiff& d) {
         for (const auto& m : d.modified_accounts) {
@@ -27,36 +28,41 @@ class WrittenSet {
         for (const auto& a : d.deleted_accounts) {
             put(acc_fp(a));
             put(wipe_fp(a));  // its storage is gone: every slot counts as written
+            wiped_ = true;
         }
     }
+    bool empty() const noexcept { return n_ == 0; }
     void note_account(const evmc::address& a) { put(acc_fp(a)); }
-    bool account(const evmc::address& a) const noexcept { return has(acc_fp(a)); }
+    void note_slot(const evmc::address& a, const evmc::bytes32& k) { put(slot_fp(a, k)); }
+    bool account(const evmc::address& a) const noexcept { return n_ != 0 && has(acc_fp(a)); }
     bool slot(const evmc::address& a, const evmc::bytes32& k) const noexcept {
-        return has(slot_fp(a, k)) || has(wipe_fp(a));
+        return n_ != 0 && (has(slot_fp(a, k)) || (wiped_ && has(wipe_fp(a))));
     }
 
   private:
-    static uint64_t mix(uint64_t h) noexcept {
-        h ^= h >> 33;
-        h *= 0xff51afd7ed558ccdULL;
-        h ^= h >> 33;
-        h *= 0xc4ceb9fe1a85ec53ULL;
-        h ^= h >> 33;
-        return h | 1;  // 0 = empty
+    static uint64_t load(const uint8_t* p) noexcept {
+        uint64_t w;
+        std::memcpy(&w, p, 8);
+        return w;
     }
-    static uint64_t words(const uint8_t* p, size_t n, uint64_t h) noexcept {
-        for (size_t i = 0; i < n; i += 8) {
-            uint64_t w = 0;
-            std::memcpy(&w, p + i, n - i < 8 ? n - i : 8);
-            h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
-            h ^= h >> 29;
-        }
-        return h;
+    static uint64_t fin(uint64_t h) noexcept {
+        h ^= h >> 32;
+        h *= 0xd6e8feb86659fd93ULL;
+        h ^= h >> 32;
+        return h != 0 ? h : 1;  // 0 = empty
     }
-    static uint64_t acc_fp(const evmc::address& a) noexcept { return mix(words(a.bytes, 20, 0x1)); }
-    static uint64_t wipe_fp(const evmc::address& a) noexcept { return mix(words(a.bytes, 20, 0x2)); }
+    static uint64_t addr_h(const evmc::address& a, uint64_t seed) noexcept {
+        uint32_t w2;
+        std::memcpy(&w2, a.bytes + 16, 4);
+        return (load(a.bytes) + seed) * 0x9e3779b97f4a7c15ULL ^ load(a.bytes + 8) * 0xc2b2ae3d27d4eb4fULL ^
+               (w2 + seed) * 0x165667b19e3779f9ULL;
+    }
+    static uint64_t acc_fp(const evmc::address& a) noexcept { return fin(addr_h(a, 1)); }
+    static uint64_t wipe_fp(const evmc::address& a) noexcept { return fin(addr_h(a, 2)); }
     static uint64_t slot_fp(const evmc::address& a, const evmc::bytes32& k) noexcept {
-        return mix(words(k.bytes, 32, words(a.bytes, 20, 0x3)));
+        const uint64_t h = addr_h(a, 3) ^ load(k.bytes) * 0x27d4eb2f165667c5ULL ^ load(k.bytes + 8) * 0x94d049bb133111ebULL ^
+                           load(k.bytes + 16) * 0xbf58476d1ce4e5b9ULL ^ load(k.bytes + 24) * 0xff51afd7ed558ccdULL;
+        return fin(h);
     }
     void put(uint64_t f) {
         if ((n_ + 1) * 2 > t_.size()) grow();
@@ -88,6 +94,7 @@ class WrittenSet {
     }
     std::vector<uint64_t> t_;  // open addressing, power-of-two size, load <= 1/2
     size_t n_{0};
+    bool wiped_{false};
 };
 
 }  // namespace silkworm

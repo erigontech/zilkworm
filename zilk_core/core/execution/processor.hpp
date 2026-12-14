@@ -109,6 +109,11 @@ class ExecutionProcessor {
     //! The next execute_transaction records its observations and results into
     //! `c` (speculative workers). Cleared after one transaction.
     void set_capture(TxCapture* c) noexcept { capture_ = c; }
+    //! The state was reset to the parent: forget what earlier applies wrote (RespecWorker).
+    void wset_reset() noexcept {
+        written_.clear();
+        wset_ok_ = true;
+    }
 
     //! Captures from the speculative pass, consulted by execute_block.
     void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
@@ -185,6 +190,8 @@ class ExecutionProcessor {
     //! absent ones too, slots, code, and the observations of balances and
     //! nonces), else the first key only one of them read: a witness gap.
     static std::string compare_reads(const TxCapture& real, const TxCapture& spec);
+    //! Marks the capture's reads that this state's earlier applies wrote (TxCapture::wset_dirty).
+    void wset_mark_dirty(TxCapture& cap) const noexcept;
     //! Notes the block's first written-set disagreement (SerialStats::Wset).
     void wset_first(SerialStats::Wset& w, char kind, const evmc::address& a, const evmc::bytes32& k = {}) const noexcept;
 
@@ -214,7 +221,8 @@ class ExecutionProcessor {
     WrittenSet written_;              //!< the serial pass's writes so far (SerialStats::Wset)
     std::vector<uint8_t> wset_elig_;  //!< per key of the check in hand: eligible
     bool wset_round_{false};          //!< the check in hand is not a first capture's
-    bool wset_ok_{false};             //!< written_ holds every write of the block so far
+    bool wset_track_{true};           //!< written_ follows every apply (workers always; the serial pass with a table)
+    bool wset_ok_{true};              //!< ...and has missed none
     bool time_evm_{false};      //!< the next execute_transaction times transition() into evm_ns_
     uint64_t evm_ns_{0};
     DeferredJobs* deferred_{nullptr};

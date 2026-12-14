@@ -269,10 +269,10 @@ BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStat
     f.wset_skip_ok = w.skip_ok;
     f.wset_disagree = w.disagree;
     f.wset_disagree_r = w.disagree_r;
-    f.wset_elig_us = us(w.elig_ns);
-    f.wset_r_us = us(w.r_ns);
-    f.wset_code_us = us(w.code_ns);
-    f.wset_own_us = us(w.own_ns);
+    f.wset_elig_us = us(w.elig_est());
+    f.wset_r_us = us(w.r_est());
+    f.wset_code_us = us(w.code_est());
+    f.wset_own_us = us(w.own_est());
     return f;
 }
 
