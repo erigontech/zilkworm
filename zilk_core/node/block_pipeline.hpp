@@ -507,9 +507,9 @@ class BlockPipeline {
         //! VALID line fold_parts. Wins: random over fold_parts.
         bool fold_parts{false}, fold_parts_random{false};
         //! --fold-warm: the prefetch leaves a covered account's written slots out only when its early fold is done
-        //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. Random: per
-        //! block, VALID line fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
-        bool fold_warm{false}, fold_warm_random{false};
+        //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. VALID line
+        //! fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
+        bool fold_warm{false};  // test hook: the node always warms a started fold's slots (fold P5a)
         //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):
         //! both before the reply, as one queue did. late: the read-only queue waits and is drained after the reply, before
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,

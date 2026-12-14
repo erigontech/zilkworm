@@ -412,6 +412,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "sum >= 8M (the record's; WIN -3.4% mean on node A)"},
     {"--chain-warm-min-gas", "#", nullptr, "the chain's gas floor is the record's 1000000"},
     {"--chain-warm-chain-gas", "#", nullptr, "the chain's gas sum is the record's 8000000"},
+    {"--fold-warm", "on,off,random", nullptr,
+     "the prefetch always leaves a covered account's written slots out until its early fold has read them; "
+     "WIN on both nodes"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -733,14 +736,6 @@ void usage() {
         "                         (default on; needs --early-storage-fold). random: per block\n"
         "                         (a hash of its number). VALID line: fold_parts 0/1,\n"
         "                         fold_parts_n, fold_parts_engine\n"
-        "  --fold-warm <on|off|random>\n"
-        "                         the trie-path prefetch leaves an account's written slots out\n"
-        "                         only once its early fold has read them (the fold done, every\n"
-        "                         part of --fold-parts too); a fold started but not done has its\n"
-        "                         slots warmed like any other account's, 32 wide (default on;\n"
-        "                         needs --early-storage-fold and --prefetch-threads > 1). random:\n"
-        "                         per block (a hash of its number). VALID line: fold_warm 0/1,\n"
-        "                         us.parts fold_warm_slots\n"
         "  --warm-reads <now|late|random>\n"
         "                         the speculative warming splits its paths by class: a key the\n"
         "                         block writes (by any transaction) warms before the reply, a\n"
@@ -1121,7 +1116,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool early_fold_given = false;
     unsigned early_fold_threads = 3;  // --early-fold-threads: the threads the early storage folds run on
     bool fold_parts = node_defaults::kFoldParts, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
-    bool fold_warm = node_defaults::kFoldWarm, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
+    bool fold_warm = node_defaults::kFoldWarm;  // test hook: the node always warms a started fold's slots (fold P5a)
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
     bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // --cache-targeted-unwind: an unwind restores the keys it names
@@ -1292,13 +1287,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             fold_parts = *k == Knob::On;
             fold_parts_random = *k == Knob::Random;
             fold_parts_given = true;
-        }
-        else if (a == "--fold-warm") {
-            const auto k = parse_knob(next("--fold-warm"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--fold-warm: on, off or random\n"); return 2; }
-            fold_warm = *k == Knob::On;
-            fold_warm_random = *k == Knob::Random;
-            fold_warm_given = true;
         }
         else if (a == "--warm-reads") {
             const std::string v = next("--warm-reads");
@@ -1860,9 +1848,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (fold_parts_given && (fold_parts || fold_parts_random) && !early_storage_fold) {
         warn("--fold-parts has no effect without --early-storage-fold");
     }
-    if (fold_warm_given && (fold_warm || fold_warm_random) && !early_storage_fold) {
-        warn("--fold-warm has no effect without --early-storage-fold");
-    }
     if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
     }
@@ -2069,7 +2054,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fold_parts = fold_parts;
     pc.fold_parts_random = fold_parts_random;
     pc.fold_warm = fold_warm;
-    pc.fold_warm_random = fold_warm_random;
     pc.catchup_commit_batch = catchup_commit_batch;
     // The auto shape is the node's own choice: the bare line's default, an
     // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
@@ -2105,7 +2089,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("fixed_off_path", pc.fixed_off_path + 2 * pc.fixed_off_path_random);
         pr("flat_cache_bytes", pc.flat_cache_bytes);
         pr("fold_parts", pc.fold_parts + 2 * pc.fold_parts_random);
-        pr("fold_warm", pc.fold_warm + 2 * pc.fold_warm_random);
+        pr("fold_warm", pc.fold_warm);
         pr("front_overlap", pc.front_overlap);
         pr("map3_async", pc.map3_async + 2 * pc.map3_async_random);
         pr("mdbx_lifo", mdbx_lifo);

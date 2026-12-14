@@ -2098,8 +2098,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Declared after `held`: gone before the state it watches.
         std::optional<EarlyFolds> early;
         const bool early_rwo = plan.root_writes_only && !recorder_.over_budget();
-        const bool fold_warm =
-            cfg_.fold_warm || (cfg_.fold_warm_random && fold_warm_arm(block.header.number));
+        const bool fold_warm = cfg_.fold_warm;
         if (cfg_.early_storage_fold) {
             out.us.early_fold_mode = 2;  // asked for, not running
             const unsigned fold_threads_now =
@@ -2109,7 +2108,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 const TestHooks* const eth = cfg_.test_hooks;
                 const bool parts = cfg_.fold_parts_random ? fold_parts_arm(block.header.number) : cfg_.fold_parts;
                 if (cfg_.fold_parts || cfg_.fold_parts_random) out.fold_parts_arm = parts;
-                if (cfg_.fold_warm || cfg_.fold_warm_random) out.fold_warm_arm = fold_warm;
+                if (cfg_.fold_warm) out.fold_warm_arm = fold_warm;
                 early.emplace(EarlyFolds::Env{
                     *early_pool_,
                     [this, &node_cache, on_overlay = plan.on_overlay()] { return open_early_backend(db_, on_overlay, node_cache); },

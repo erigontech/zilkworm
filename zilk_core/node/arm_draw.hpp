@@ -34,7 +34,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kFixedOffSalt, 0x9fb21c651e98df25ull) \
     X(kJobGasSalt, 0x2d358dccaa6c78a5ull) \
     X(kFoldPartsSalt, 0x9b05688c2b3e6c1full) \
-    X(kFoldWarmSalt, 0x3f84d5b5b5470917ull) \
     X(kRebaseAcctSalt, 0x2f8a3d5c14e9b067ull) \
     X(kCertainSalt, 0x4b7a70e9b5b32944ull) \
     X(kScoutSalt, 0x61c8864680b583ebull) \
@@ -94,8 +93,6 @@ inline bool job_gas_used_arm(uint64_t block_number) noexcept { return (splitmix6
 inline bool rebase_acct_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kRebaseAcctSalt) & 1) != 0; }
 //! --fold-parts random: the block's arm (1 = large early folds run as parts).
 inline bool fold_parts_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFoldPartsSalt) & 1) != 0; }
-//! --fold-warm random: the block's arm (1 = a covered account's slots are warmed while its fold is not done).
-inline bool fold_warm_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFoldWarmSalt) & 1) != 0; }
 //! --p4-certain random: the block's arm (1 = its certain keys are read at arrival).
 inline bool certain_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kCertainSalt) & 1) != 0; }
 //! --spec-scout random: the block's arm (1 = non-pool chains scout first).
