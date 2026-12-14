@@ -871,10 +871,9 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // --sweep-in-wait: the set-up and the published captures' preparing (RespecRun::sweep_wait)
     // run in the barrier's wait; the sweep's steps at the release apply what was prepared, in the same
     // order and with the same predictions, so the plan is the flag-off one.
-    const bool sw = sweep_in_wait_for(cfg, block.header.number);
+    const bool sw = cfg.sweep_in_wait;
     const bool early = respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr && sw;
     const bool sw_wait = early && sw;
-    if (cfg.sweep_in_wait || cfg.sweep_in_wait_random) out.sweep_in_wait_arm = sw_wait;
     if (early) {
         const bool map3_async =
             cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);

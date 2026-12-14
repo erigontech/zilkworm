@@ -3741,10 +3741,7 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on applies the state the flag-off 
         CHECK(a.state_root == b.state_root);
         CHECK(off.witness(number) == on.witness(number));
         CHECK_FALSE(off.witness(number).empty());
-        CHECK_FALSE(a.sweep_in_wait_arm.has_value());  // the flag-off line has no arm
-        if (!txs.empty()) {  // a launch with nothing to speculate returns before the arm
-            REQUIRE(b.sweep_in_wait_arm.has_value());
-            CHECK(*b.sweep_in_wait_arm == true);
+        if (!txs.empty()) {  // a launch with nothing to speculate returns before the plan
             CHECK(b.us.respec.sw_wait_txs <= txs.size());  // what the wait prepared is the block's captures
         }
         return b;
@@ -3812,12 +3809,9 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on, the race and the late sweep ap
         CHECK(a.state_root == b.state_root);
         CHECK(off.witness(number) == on.witness(number));
         CHECK_FALSE(off.witness(number).empty());
-        CHECK_FALSE(a.sweep_in_wait_arm.has_value());
         if (!txs.empty()) {  // a launch with nothing to speculate returns before the plan
             CHECK(a.us.respec.mode == 1);  // the race launches every plan
             CHECK(b.us.respec.mode == 1);
-            REQUIRE(b.sweep_in_wait_arm.has_value());
-            CHECK(*b.sweep_in_wait_arm == true);
             CHECK(b.us.respec.sw_wait_txs <= txs.size());
         }
         return b;

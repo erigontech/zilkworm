@@ -39,7 +39,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
-    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
 Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
 #undef Z6M_ARM_SALT_DEF
@@ -91,10 +90,6 @@ inline bool warm_reads_late_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWarmReadsSalt) & 1) != 0;
 }
 inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kPassAheadSalt) & 1) != 0; }
-//! --sweep-in-wait random: the block's arm (1 = the plan's sweep prepares the published captures in the barrier's wait).
-inline bool sweep_in_wait_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kSweepInWaitSalt) & 1) != 0;
-}
 //! --payload-scan random: the arm (1 = scanned) of the request with this counter value.
 inline bool payload_scan_arm(uint64_t request_counter) noexcept {
     return (splitmix64(request_counter ^ kPayloadScanSalt) & 1) != 0;

@@ -112,11 +112,6 @@ inline bool respec_enabled(const BlockPipeline::Config& c) noexcept {
 }
 
 
-//! The block's sweep-in-wait arm: the flag, or under --sweep-in-wait random a draw by the number.
-inline bool sweep_in_wait_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.sweep_in_wait_random ? sweep_in_wait_arm(number) : c.sweep_in_wait;
-}
-
 //! The block's pass-ahead arm: the flag, or under --pass-ahead random a draw by the number.
 inline bool pass_ahead_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.pass_ahead_random ? pass_ahead_arm(number) : c.pass_ahead;

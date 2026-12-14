@@ -255,13 +255,11 @@ class BlockPipeline {
         //! of one sweeps first and works only after.
         bool respec_late_sweep{false};
 
-        //! --sweep-in-wait: in the spec barrier's wait, on the engine thread, each first capture that has published has
-        //! its writes prepared for the version map (VersionMap::prepare: the diff's index, the code's hash, the map's
-        //! places); the plan's sweep at the release applies them in transaction order instead of inserting, and predicts
-        //! as always, so its predicted and queued sets are the ones without the flag. The plan's set-up runs in the wait
-        //! too. Needs --respec and a speculative pass. Random: per block, VALID line
-        //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us.
-        bool sweep_in_wait{false}, sweep_in_wait_random{false};
+        //! In the spec barrier's wait, on the engine thread, each first capture that has published has its writes
+        //! prepared for the version map (VersionMap::prepare: the diff's index, the code's hash, the map's places);
+        //! the plan's sweep at the release applies them in transaction order instead of inserting, and predicts as
+        //! always, so its predicted and queued sets are the ones without it. Needs --respec and a speculative pass.
+        bool sweep_in_wait{false};  // test hook: the node always prepares in the wait (fold P8a)
         //! Read the block's worker answers (BlockReadMemo) before the flat cache.
         bool read_memo{false};  // test hook: the node always reads them (fold P5b)
         //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's

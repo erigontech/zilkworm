@@ -504,7 +504,6 @@ struct Outcome {
     std::optional<bool> nocap_ahead_arm;
     //! The block's precompile-cache arm (0 on a re-run); unset when the cache is off.
     std::optional<bool> pcache_arm;
-    std::optional<bool> sweep_in_wait_arm;  //!< --sweep-in-wait off|on|random: 1 = the block's captures were prepared in the wait
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;

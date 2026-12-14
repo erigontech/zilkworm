@@ -340,10 +340,8 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
         put("sw_add_us", r.sw_add_us);
         put("sw_deps_us", r.sw_deps_us);
         put("sw_jobs_us", r.sw_jobs_us);
-        if (out.sweep_in_wait_arm) {  // --sweep-in-wait: what the barrier's wait prepared, and its wall there
-            put("sw_wait_txs", r.sw_wait_txs);
-            put("sw_wait_us", r.sw_wait_us);
-        }
+        put("sw_wait_txs", r.sw_wait_txs);  // the barrier wait's share (sweep-in-wait is on): what it prepared
+        put("sw_wait_us", r.sw_wait_us);
     }
     if (r.r3 != 0) {  // the third round ran for this block (--respec-rounds 3): its figures beside the second's
         put("r3", r.r3);
@@ -1208,9 +1206,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                         : std::string{}) +
                                 (job.out.pcache_arm ? ",\"pcache\":" + std::to_string(*job.out.pcache_arm ? 1 : 0)
                                                     : std::string{}) +
-                                (job.out.sweep_in_wait_arm ? ",\"sweep_in_wait\":" +
-                                                             std::to_string(*job.out.sweep_in_wait_arm ? 1 : 0)
-                                                       : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
                                                         : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).
