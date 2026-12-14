@@ -504,7 +504,7 @@ void SpecPass::worker(unsigned t) {
                     reuse_table->note_run_start(i, static_cast<uint64_t>(std::max<int64_t>(
                         0, std::chrono::duration_cast<std::chrono::microseconds>(t_s0 - t_launch0).count())));
                 }
-                // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
+                // The serial race: the run stops if the pass finishes i first (kMarkCancelled).
                 const uint64_t gas0 = proc->cumulative_gas_used();
                 const bool ran = !scouting && reuse_table && reuse_table->serial_race && txn.authorizations.empty()
                                      ? proc->execute_transaction_watched(txn, r, reuse_table->mark(i),
@@ -807,8 +807,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         reuse_table->race_budget_us = cfg.spec_race_budget_us;
         reuse_table->race_reexec_max_gas = spec_race ? cfg.spec_race_reexec_max_gas : 0;
         reuse_table->race_run_cap_us = cfg.spec_race_run_cap_us;
-        reuse_table->serial_race = spec_race && cfg.spec_race_reexec_max_gas != 0 && serial_race_for(cfg, block.header.number);
-        if (cfg.spec_race_serial_random) out.srace_arm = reuse_table->serial_race;
+        reuse_table->serial_race = spec_race && cfg.spec_race_reexec_max_gas != 0 && cfg.spec_race_serial;
         if (cfg.pass_ahead_random) out.pa_arm = pass_ahead_for(cfg, block.header.number);
         reuse_table->per_field = cfg.reuse_per_field;
         if (!spec_race) probe::hit(probe::kRaceOff);

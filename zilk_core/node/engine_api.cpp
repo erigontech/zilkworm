@@ -501,7 +501,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
              ",\"us\":" + std::to_string(t.us) + "}";
     }
     j += ']';
-    // --spec-race-serial: the raced transactions, one row each: to 0 the pass's run was used
+    // the serial race: the raced transactions, one row each: to 0 the pass's run was used
     // (sel 0 cancelled, 1 tie), to 1 the worker's capture (sel 2); st, wr, us as race_tx's; af the loop's
     // time after the row's lap (us).
     j += ",\"raced_tx\":[";
@@ -1163,7 +1163,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (job.out.cap_arm ? ",\"cap_arm\":" + std::to_string(*job.out.cap_arm) : std::string{}) +
                                 (job.out.cap_level ? ",\"cap_level\":" + std::to_string(*job.out.cap_level) : std::string{}) +
                                 (job.out.cap_bucket ? ",\"cap_bucket\":" + std::to_string(*job.out.cap_bucket) : std::string{}) +
-                                (job.out.srace_arm ? ",\"srace\":" + std::to_string(*job.out.srace_arm ? 1 : 0) : std::string{}) +
                                 (job.out.srace ? ",\"srace_n\":" + std::to_string(job.out.srace->n) +
                                                  ",\"srace_ser\":" + std::to_string(job.out.srace->ser) +
                                                  ",\"srace_wkr\":" + std::to_string(job.out.srace->wkr) +
@@ -1418,7 +1417,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"spec_last_index\":" + std::to_string(job.out.us.spec_last_index) +
                                 ",\"spec_exec_missing\":" + std::to_string(job.out.us.spec_exec_missing) +
                                 ",\"spec_await1_us\":" + std::to_string(job.out.us.spec_await1_us) +
-                                // The race's waits beside the budgeted ones (--spec-race-reexec-max-gas).
+                                // The race's waits beside the budgeted ones.
                                 ",\"spec_race_run_n\":" + std::to_string(job.out.us.spec_race_run_n) +
                                 ",\"spec_race_run_us\":" + std::to_string(job.out.us.spec_race_run_us) +
                                 ",\"spec_race_queued_n\":" + std::to_string(job.out.us.spec_race_queued_n) +

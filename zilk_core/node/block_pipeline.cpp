@@ -2204,7 +2204,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.spec_exec_missing = reuse_table->stats.missing;
             out.us.spec_await1_us =
                 static_cast<uint32_t>(std::min<uint64_t>(reuse_table->race_waited_us, UINT32_MAX));
-            // The race's waits beside the budgeted ones (--spec-race-reexec-max-gas): on a capture a worker was
+            // The race's waits beside the budgeted ones: on a capture a worker was
             // making, on a queued one too heavy to execute at once, and how many of the waits fell back to the
             // pass's own execution -- with, of the running waits, the ones the safety cap ended (a mark that
             // outlived its worker: a bug).

@@ -590,7 +590,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         } catch (...) {
         }
     }
-    // --spec-race-serial meter: each lap's start, for the raced rows' after-lap (one per tx at most).
+    // the serial race's meter: each lap's start, for the raced rows' after-lap (one per tx at most).
     const bool raced_rows_on = reuse_ != nullptr && reuse_->serial_race;
     if (raced_rows_on && reuse_->stats.lap_start_ns.capacity() < block_.transactions.size()) {
         try {
@@ -634,10 +634,10 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         access_index_ = static_cast<uint32_t>(tx_index) + 1;
         // --spec-race: a capture a worker is still making is waited for (within bounds), one nobody has
         // begun is taken as absent: the pass executes the transaction itself. With
-        // --spec-race-reexec-max-gas the wait for one being made has no limit of its own (the table's
+        // Above the reexec gas limit the wait for one being made has no limit of its own (the table's
         // safety cap is all that bounds it), and one queued above the gas limit is waited for too: the
         // pass's own execution of either would redo what the worker is about to do.
-        // --spec-race-serial: a capture being made is raced instead (race_serial).
+        // The serial race: a capture being made is raced instead (race_serial).
         // --pass-ahead: a capture the walker made during a race goes first; it holds or the usual path follows.
         bool pa_done = false, pa_failed = false;
         if (TxCapture* ahead = reuse_ != nullptr && reuse_->ahead_on() ? reuse_->take_ahead(tx_index) : nullptr) {
@@ -873,7 +873,7 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     }
 #ifdef HOST_EXEC
     lap.finish(SerialStats::kLoop);
-    // --spec-race-serial meter: each raced row's after-lap, the loop's time after its lap: from the next lap's
+    // the serial race's meter: each raced row's after-lap, the loop's time after its lap: from the next lap's
     // start (the row's own lap is not after it) to the loop's end.
     if (raced_rows_on) {
         const int64_t end_ns = steady_now_ns();
