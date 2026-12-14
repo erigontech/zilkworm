@@ -41,7 +41,7 @@ int usage() {
                  "usage: z6m_extent build  <state.mdbx> <region_dir> [--k N] [--base-log2 N] [--fill F] [--limit ROWS]\n"
                  "       z6m_extent verify <state.mdbx> <region_dir> [--k N] [--base-log2 N] [--samples N]\n"
                  "       z6m_extent timing <state.mdbx> <region_dir> [--k N] [--base-log2 N] [--samples N]"
-                 " [--prefault on|off|slots] [--map-random on|off]\n"
+                 " [--map-random on|off]\n"
                  "       z6m_extent stats  <state.mdbx> <region_dir> [--k N] [--base-log2 N]   (extent size classes; db not opened)\n");
     return 2;
 }
@@ -198,12 +198,10 @@ int run_timing(const Args& a) {
         if (auto g = (*db)->get_node_row_raw(*r, evmc::bytes32{}, p)) sink += g->size();
     };
     auto print = [&](const char* tag, const std::array<double, 4>& e, const std::array<double, 4>& d) {
-        const char* pm = a.o.prefault == ExtentPrefault::kOn ? "on"
-                        : (a.o.prefault == ExtentPrefault::kSlots ? "slots" : "off");
-        std::printf("{\"timing\":\"%s\",\"samples\":%zu,\"prefault\":\"%s\",\"map_random\":\"%s\","
-                    "\"extent_us\":{\"p50\":%.1f,\"p90\":%.1f,\"p99\":%.1f,\"p999\":%.1f},"
+        std::printf("{\"timing\":\"%s\",\"samples\":%zu,\"map_random\":\"%s\",",
+                    "\"extent_us\":{\"p50\":%.1f,\"p90\":%.1f,\"p99\":%.1f,\"p999\":%.1f},",
                     "\"mdbx_us\":{\"p50\":%.1f,\"p90\":%.1f,\"p99\":%.1f,\"p999\":%.1f}}\n",
-                    tag, sample.size(), pm, a.o.map_random ? "on" : "off", e[0], e[1], e[2], e[3], d[0], d[1],
+                    tag, sample.size(), a.o.map_random ? "on" : "off", e[0], e[1], e[2], e[3], d[0], d[1],
                     d[2], d[3]);
         std::fflush(stdout);
     };
@@ -376,18 +374,10 @@ int main(int argc, char** argv) {
         else if (s == "--fill" && i + 1 < argc) a.o.build_fill = std::atof(argv[++i]);
         else if (s == "--limit" && i + 1 < argc) a.limit = std::strtoull(argv[++i], nullptr, 10);
         else if (s == "--samples" && i + 1 < argc) a.samples = std::strtoull(argv[++i], nullptr, 10);
-        else if (s == "--no-prefault") a.o.prefault = ExtentPrefault::kOff;
         else if (s == "--map-random" && i + 1 < argc) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") return usage();
             a.o.map_random = v == "on";
-        }
-        else if (s == "--prefault" && i + 1 < argc) {
-            const std::string v = argv[++i];
-            if (v == "on") a.o.prefault = ExtentPrefault::kOn;
-            else if (v == "off") a.o.prefault = ExtentPrefault::kOff;
-            else if (v == "slots") a.o.prefault = ExtentPrefault::kSlots;
-            else return usage();
         }
         else return usage();
     }

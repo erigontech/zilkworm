@@ -319,7 +319,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--mem-pressure-adapt", "off", nullptr, "the VALID line's pressure object is removed (never on)"},
     {"--p4-double-read", "off", nullptr, "the double-read meter was a step-0 probe and is removed"},
     {"--no-extent-prefault", nullptr, nullptr,
-     "--extent-prefault off is the only spelling: the alias is removed", nullptr, true},
+     "--extent-prefault is removed: a region lookup always advises the whole extent", nullptr, true},
     {"--extent-map-random", "off", nullptr, "MADV_RANDOM over the extent mapping is removed (off on both nodes)"},
     {"--cache-write-through", "off", nullptr, "the cache write-through at VALID had a stale-entry hole and is removed"},
     {"--cache-policy", "clock", nullptr, "the clock is the only eviction: S3-FIFO was measured worse and is removed"},
@@ -418,6 +418,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "a code value's pages are always advised in one madvise when it crosses a page (on; VALID code_ra 0/1)"},
     {"--verify-stub-reads", nullptr, nullptr,
      "the keccak of every leaf synthesized from a stub is always recomputed and one that does not match is refused"},
+    {"--extent-prefault", "on,off,slots,random", nullptr,
+     "a region lookup always MADV_WILLNEEDs the whole extent before its binary search (on; off lost +17%, slots +11%)"},
     {"--p4-certain", "on,off,random", nullptr,
      "a block's certain keys are always read at arrival on the certain readers (default on; needs --front-overlap)"},
     {"--fold-warm", "on,off,random", nullptr,
@@ -543,11 +545,6 @@ void usage() {
         "                         commit path. Default 128 (~1-2 GB); 0 = in-db.\n"
         "  --stub-storage-leaves  write storage leaves as stubs too (schema 3 stores\n"
         "                         converted with --storage-stubs run with this on)\n"
-        "  --extent-prefault <m>  a region lookup's read advice: on = one WILLNEED for\n"
-        "                         the whole extent, slots = the header page and the slot\n"
-        "                         table, off = none, random = per block (on/slots/off);\n"
-        "                         VALID line extent_prefault 0/1/2, us.parts ext_lookups/\n"
-        "                         ext_willneed_kib\n"
         "  --extent-dir <dir>     the extent region of a split store (unit 18 §18.5):\n"
         "                         required for, and only for, a store converted with\n"
         "                         z6m_dbcopy --extent-dir\n"
@@ -1143,7 +1140,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint32_t scout_miss_budget = 0;
     bool scout_miss_budget_random = false;
     bool code_readahead = node_defaults::kCodeReadahead;  // test hook: the node always readsaheads code (fold P5a)
-    bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool chain_warm = node_defaults::kChainWarm;  // test hook: the node always warms chains (fold P5a)
     bool nocap_ahead = node_defaults::kNocapAhead;  // test hook: the node always walks ahead (fold P5a)
     bool precompile_cache = node_defaults::kPrecompileCache, precompile_cache_random = false;  // --precompile-cache
@@ -1189,19 +1185,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--no-hash-nodes") dbo.write_hash_nodes = false;
         else if (a == "--extent-dir") dbo.extent_dir = next("--extent-dir");
         else if (a == "--stub-storage-leaves") dbo.stub_storage_leaves = true;
-        else if (a == "--extent-prefault") {
-            const std::string v = next("--extent-prefault");
-            extent_prefault_random = v == "random";  // last one given wins
-            if (v == "on") dbo.extent_prefault = ExtentPrefault::kOn;
-            else if (v == "off") dbo.extent_prefault = ExtentPrefault::kOff;
-            else if (v == "slots") dbo.extent_prefault = ExtentPrefault::kSlots;
-            else if (extent_prefault_random) {
-                dbo.extent_prefault = ExtentPrefault::kOn;
-            } else {
-                std::fprintf(stderr, "--extent-prefault: on, off, slots or random\n");
-                return 2;
-            }
-        }
         else if (a == "--diff-port") { if (!num("--diff-port", diff_port, 0, 65535)) return 2; }
         else if (a == "--diff-addr") diff_addr = next("--diff-addr");
         else if (a == "--diff-cache") diff_cache = next("--diff-cache");
@@ -1799,9 +1782,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
              "(with the deferred witness); without it the prefetch warms those paths before the fold, so the flag has "
              "nothing to do");
     }
-    if (dbo.extent_dir.empty() && (dbo.extent_prefault != ExtentPrefault::kOn || extent_prefault_random)) {
-        warn("--extent-prefault has no effect without --extent-dir");
-    }
     if (early_storage_fold && (parallel_folds == 0 || reuse_mode == 0 || !root_writes_only || !rwo_live)) {
         if (!early_fold_given) {  // default on: off quietly where it cannot run
             early_storage_fold = false;
@@ -1995,8 +1975,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_scout_miss_budget = scout_miss_budget;
     pc.spec_scout_miss_budget_random = scout_miss_budget_random;
     pc.code_readahead = code_readahead;
-    pc.extent_prefault = dbo.extent_prefault;
-    pc.extent_prefault_random = extent_prefault_random;
     pc.chain_warm = chain_warm;
     pc.nocap_ahead = nocap_ahead;
     pc.precompile_cache = precompile_cache;
@@ -2045,7 +2023,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("emit_witness", pc.emit_witness);
         pr("exec_start_cap", static_cast<uint8_t>(pc.exec_start_cap));  // 0 fixed, 1 random, 2 adapt, 3 adapt-ab
         pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
-        pr("extent_prefault", u(pc.extent_prefault) + 8 * u(pc.extent_prefault_random));
         pr("fed_defer", pc.fed_defer + 2 * pc.fed_defer_random);
         pr("fixed_off_path", pc.fixed_off_path + 2 * pc.fixed_off_path_random);
         pr("flat_cache_bytes", pc.flat_cache_bytes);

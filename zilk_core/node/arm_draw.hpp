@@ -38,7 +38,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kScoutSalt, 0x61c8864680b583ebull) \
     X(kScoutBudgetSalt, 0x2545f4914f6cd917ull) \
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
-    X(kExtentPrefaultSalt, 0x7e2a91c4b3d6508full) \
     X(kReadMemoSalt, 0x3a8f05c5d1b7e94dull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
@@ -121,10 +120,6 @@ inline bool payload_scan_arm(uint64_t request_counter) noexcept {
 //! --note-after-reply random: the block's arm (1 = the note runs after the reply).
 inline bool note_after_reply_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kNoteAfterSalt) & 1) != 0;
-}
-//! --extent-prefault random: the block's advice arm, 0 = off, 1 = on, 2 = slots (ExtentPrefault).
-inline uint8_t extent_prefault_arm(uint64_t block_number) noexcept {
-    return static_cast<uint8_t>(splitmix64(block_number ^ kExtentPrefaultSalt) % 3);
 }
 
 enum class Knob : uint8_t { Off, On, Random };

@@ -1438,13 +1438,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // until the next block arms its own: that commit's after-reply reads follow their own block's draw.
     const bool code_ra = block.header.number != 0 && cfg_.code_readahead;
     if (cfg_.code_readahead) out.code_ra_arm = code_ra;
-    // --extent-prefault: the block's arm, set once the wait below has joined the previous commit and held until the next block arms its own (the after-reply commit and late warm follow it).
-    const auto ext_pf = block.header.number != 0 && cfg_.extent_prefault_random
-                             ? static_cast<ExtentPrefault>(extent_prefault_arm(block.header.number))
-                             : cfg_.extent_prefault;
-    if (cfg_.extent_prefault != ExtentPrefault::kOn || cfg_.extent_prefault_random) {
-        out.extent_pf_arm = static_cast<uint8_t>(ext_pf);
-    }
     if (cfg_.chain == nullptr) {
         out.status = Outcome::Status::kInternalError;
         out.internal = Error::kBadPayload;
@@ -1545,7 +1538,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // had absorbed it.)
     // The previous commit is joined: this block's advice arm and its meter start here.
     db_.reset_extent_meter();
-    db_.set_extent_prefault(ext_pf);
     db_.reset_code_ra_meter();
     db_.set_code_readahead(code_ra);
     const auto t_refresh = clock::now();

@@ -1206,8 +1206,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                    : std::string{}) +
                                 (job.out.code_ra_arm ? ",\"code_ra\":" + std::to_string(*job.out.code_ra_arm ? 1 : 0)
                                                     : std::string{}) +
-                                (job.out.extent_pf_arm ? ",\"extent_prefault\":" + std::to_string(*job.out.extent_pf_arm)
-                                                       : std::string{}) +
                                 (job.out.chain_warm_arm ? ",\"chain_warm\":" + std::to_string(*job.out.chain_warm_arm ? 1 : 0)
                                                        : std::string{}) +
                                 (job.out.nocap_ahead_arm ? ",\"nocap_ahead\":" + std::to_string(*job.out.nocap_ahead_arm ? 1 : 0)
