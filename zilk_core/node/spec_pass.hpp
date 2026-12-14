@@ -137,10 +137,6 @@ inline bool fed_defer_for(const BlockPipeline::Config& c, uint64_t number) noexc
     return c.fed_defer_random ? fed_defer_arm(number) : c.fed_defer;
 }
 
-//! The block's job-gas arm: the flag, or under --respec-job-gas random a draw by the number (1 = used).
-inline bool job_gas_used_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.respec_job_gas_random ? job_gas_used_arm(number) : c.respec_job_gas_used;
-}
 
 //! The block's --warm-reads arm (1 = the read-only paths warm after the reply), a draw by the number under random.
 inline bool warm_reads_late_for(const BlockPipeline::Config& c, uint64_t number) noexcept {

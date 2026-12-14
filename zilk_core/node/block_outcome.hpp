@@ -487,7 +487,6 @@ struct Outcome {
     //! The block's --fixed-off-path random arm; unset otherwise.
     std::optional<bool> fixed_off_arm;
     //! The block's --respec-job-gas random arm (1 = used); unset otherwise.
-    std::optional<bool> job_gas_arm;
     //! The block's --fold-parts arm when the flag is on or random and the early folds ran; unset otherwise.
     std::optional<bool> fold_parts_arm;
     //! The block's --fold-warm arm when the flag is on or random and the early folds ran; unset otherwise.

@@ -883,7 +883,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
             cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
         respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                        late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
-        respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
+        respec->set_job_gas_by_used(cfg.respec_job_gas_used);
         respec->set_sweep_in_wait(sw_wait);
         reuse_table->round_two_limit = cfg.respec_wait_limit_us;
         reuse_table->round_two_budget = cfg.respec_wait_budget_us;
@@ -959,12 +959,11 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             const bool fed_defer =
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
-            if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
             if (!respec) {  // no --respec: the whole plan here, as always
                 probe::hit(probe::kRespecLate);
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                               late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
-                respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
+                respec->set_job_gas_by_used(cfg.respec_job_gas_used);
                 reuse_table->round_two_limit = cfg.respec_wait_limit_us;
                 reuse_table->round_two_budget = cfg.respec_wait_budget_us;
                         respec->plan();
@@ -979,7 +978,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             if (!map3_async) probe::hit(probe::kMap3Off);
             if (!fed_defer) probe::hit(probe::kFedOff);
             if (!pa) probe::hit(probe::kPassAheadOff);
-            if (job_gas_used_for(cfg, block.header.number)) probe::hit(probe::kJobGasUsed);
+            if (cfg.respec_job_gas_used) probe::hit(probe::kJobGasUsed);
             if (cfg.respec_rounds < 3) probe::hit(probe::kRoundsLt3);
             if (pa) {
                 reuse_table->enable_ahead();

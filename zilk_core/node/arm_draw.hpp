@@ -31,7 +31,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kMap3AsyncSalt, 0x7f4a7c159e3779b9ull) \
     X(kFedDeferSalt, 0x2545f4914f6cdd1dull) \
     X(kFixedOffSalt, 0x9fb21c651e98df25ull) \
-    X(kJobGasSalt, 0x2d358dccaa6c78a5ull) \
     X(kFoldPartsSalt, 0x9b05688c2b3e6c1full) \
     X(kRebaseAcctSalt, 0x2f8a3d5c14e9b067ull) \
     X(kScoutSalt, 0x61c8864680b583ebull) \
@@ -80,8 +79,6 @@ inline bool map3_async_arm(uint64_t block_number) noexcept { return (splitmix64(
 inline bool fed_defer_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFedDeferSalt) & 1) != 0; }
 //! --fixed-off-path random: the block's arm (1 = parked commit worker, recorders swapped).
 inline bool fixed_off_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFixedOffSalt) & 1) != 0; }
-//! --respec-job-gas random: the block's arm (1 = used).
-inline bool job_gas_used_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kJobGasSalt) & 1) != 0; }
 //! --rebase-acct random: the block's arm (1 = the flat probe stores of the account path).
 inline bool rebase_acct_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kRebaseAcctSalt) & 1) != 0; }
 //! --fold-parts random: the block's arm (1 = large early folds run as parts).

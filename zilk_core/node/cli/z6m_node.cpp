@@ -466,6 +466,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the serial pass waits the record's 1000 us for a capture a thread is making, and 6000 us in all "
      "for a block"},
     {"--respec-rounds", "#", nullptr, "the re-speculation runs the record's 3 rounds"},
+    {"--respec-job-gas", "limit,used,random", nullptr,
+     "what must be under 3 M gas for a re-run is the gas the transaction declares (limit); the used "
+     "spelling was a near-miss, never re-run"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -802,12 +805,6 @@ void usage() {
         "                         predicts as it always does, so the plan is the flag-off one.\n"
         "                         Needs --respec. Default on; random: per block, VALID line\n"
         "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us\n"
-        "  --respec-job-gas <limit|used|random>\n"
-        "                         what must be under 3 M gas for a transaction to be run again:\n"
-        "                         the gas it declares (default limit) or the gas its first\n"
-        "                         capture used (used). Changes what is run, never what is\n"
-        "                         applied; used/random are refused with --respec off. random: draws\n"
-        "                         limit/used (a hash of its number); its VALID line has job_gas 0/1\n"
         "  --map3-async <on|off|random>\n"
         "                         fill the third round's map (respec.hpp map3_) on a task of the\n"
         "                         re-speculation's pool, in the sweep's transaction order, instead\n"
@@ -1025,9 +1022,6 @@ int main(int argc, char** argv) {
     bool spec_race_serial = node_defaults::kSpecRaceSerial;  // test hook: the node always races a serial capture (fold P7a)
     std::optional<Knob> pass_ahead;        // --pass-ahead
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
-    bool respec_job_gas_used = false;    // --respec-job-gas used
-    bool respec_job_gas_given = false;
-    bool respec_job_gas_random = false;  // --respec-job-gas random
     std::optional<Knob> rebase_acct;  // --rebase-acct: the account path's probes in the flat stores
     constexpr unsigned respec_rounds = node_defaults::kRespecRounds;  // the record's 3
     size_t node_cache_mb = node_defaults::kNodeCacheMb;
@@ -1314,14 +1308,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             note_after_reply = parse_knob(next("--note-after-reply"), true);
             if (!note_after_reply) { std::fprintf(stderr, "--note-after-reply: on, off or random\n"); return 2; }
         }
-        else if (a == "--respec-job-gas") {
-            const std::string v = next("--respec-job-gas");
-            if (v == "used") respec_job_gas_used = true;
-            else if (v == "limit") respec_job_gas_used = false;
-            else if (v == "random") { respec_job_gas_used = false; respec_job_gas_random = true; }
-            else { std::fprintf(stderr, "--respec-job-gas: limit, used or random\n"); return 2; }
-            respec_job_gas_given = true;
-        }
         else if (a == "--exec-start-cap") {
             const std::string v = next("--exec-start-cap");
             if (v == "fixed") exec_start_cap = CapMode::kFixed;
@@ -1580,14 +1566,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                  "(--exec-start-cap-us releases it early)");
         }
     }
-    if (respec_given && !respec && (respec_job_gas_used || respec_job_gas_random)) {
-        std::fprintf(stderr, "--respec-job-gas used or random needs the re-speculation: it is refused with --respec off\n");
-        return 2;
-    }
     if (!respec &&
         (respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
-        warn("--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
+         fed_defer_given || sweep_in_wait_given)) {
+        warn("--respec-late-sweep, --map3-async, --fed-defer "
              "and --sweep-in-wait "
              "have no effect without --respec on");
     }
@@ -1780,8 +1762,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_race_serial = spec_race_serial;
     pc.pass_ahead = knob_or(pass_ahead, node_defaults::kPassAhead) == Knob::On;
     pc.pass_ahead_random = pass_ahead == Knob::Random;
-    pc.respec_job_gas_used = respec_job_gas_used;
-    pc.respec_job_gas_random = respec_job_gas_random;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
@@ -1890,7 +1870,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("read_memo", pc.read_memo);
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
         pr("respec", pc.respec);
-        pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
+        pr("respec_job_gas_used", pc.respec_job_gas_used);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
         pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
         pr("respec_rounds", pc.respec_rounds);
