@@ -254,17 +254,12 @@ class BlockPipeline {
         //! re-speculation pool's threads for as long as it runs, so it wants at least two (`--respec-threads`): a pool
         //! of one sweeps first and works only after.
         bool respec_late_sweep{false};
-        //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
-        //! (late_sweep). Wins over respec_late_sweep.
-        bool respec_late_sweep_random{false};
 
-        //! --sweep-in-wait: in the spec barrier's wait, on the engine thread, each first capture that has published has
-        //! its writes prepared for the version map (VersionMap::prepare: the diff's index, the code's hash, the map's
-        //! places); the plan's sweep at the release applies them in transaction order instead of inserting, and predicts
-        //! as always, so its predicted and queued sets are the ones without the flag. The plan's set-up runs in the wait
-        //! too. Needs --respec and a speculative pass. Random: per block, VALID line
-        //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us.
-        bool sweep_in_wait{false}, sweep_in_wait_random{false};
+        //! In the spec barrier's wait, on the engine thread, each first capture that has published has its writes
+        //! prepared for the version map (VersionMap::prepare: the diff's index, the code's hash, the map's places);
+        //! the plan's sweep at the release applies them in transaction order instead of inserting, and predicts as
+        //! always, so its predicted and queued sets are the ones without it. Needs --respec and a speculative pass.
+        bool sweep_in_wait{false};  // test hook: the node always prepares in the wait (fold P8a)
         //! Read the block's worker answers (BlockReadMemo) before the flat cache.
         bool read_memo{false};  // test hook: the node always reads them (fold P5b)
         //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
@@ -276,25 +271,15 @@ class BlockPipeline {
         //! serial pass's fed hook wait for it (the map content is what it is without the flag). No effect without
         //! --respec-rounds 3 and the re-speculation's pool.
         bool map3_async{false};
-        //! --map3-async random: each block draws on/off (a hash of its number) and its VALID line says which (map3_async).
-        //! Wins over map3_async.
-        bool map3_async_random{false};
-        //! --fed-defer: the fed hook's twice-updated supersede runs on the reader of that map (the third round's
-        //! worker), not on the serial pass's thread; the map the second round reads is still superseded on the fed
-        //! thread. No effect without --respec-rounds 3 and the re-speculation's pool.
-        bool fed_defer{false};
-        //! --fed-defer random: each block draws on/off (a hash of its number) and its VALID line says which (fed_defer).
-        //! Wins over fed_defer.
-        bool fed_defer_random{false};
-        //! --fixed-off-path: the commit runs on one parked worker (no thread per block), and the recorders are
-        //! swapped for fresh ones with the old freed by the reaper. Random: per block, VALID line fixed_off.
-        bool fixed_off_path{false};
-        bool fixed_off_path_random{false};
-        //! --respec-job-gas used: admit a second capture on the gas the first capture used, not the gas declared (respec.hpp kMaxJobGas).
-        bool respec_job_gas_used{false};
-        //! --respec-job-gas random: each block draws limit/used (a hash of its number); its VALID line says which (job_gas).
-        //! Wins over respec_job_gas_used.
-        bool respec_job_gas_random{false};
+        //! The fed hook's twice-updated supersede runs on the reader of that map (the third round's worker), not on
+        //! the serial pass's thread; the map the second round reads is still superseded on the fed thread. Needs 3
+        //! rounds and the re-speculation's pool.
+        bool fed_defer{false};  // test hook: the node always defers it (fold P8a)
+        //! The commit runs on one parked worker (no thread per block), and the recorders are swapped for fresh ones
+        //! with the old freed by the reaper.
+        bool fixed_off_path{false};  // test hook: the node always commits this way (fold P8a)
+        //! Admit a second capture on the gas the first capture used, not the gas declared (respec.hpp kMaxJobGas).
+        bool respec_job_gas_used{false};  // test hook: the node always limits by the declared gas (fold P8a)
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once
         //! more, against the state the first captures are predicted to leave, and the serial pass tries those second
         //! captures first -- what it has always done. 3: the second captures that the serial pass will find stale are
@@ -367,9 +352,9 @@ class BlockPipeline {
         //! Where the pass would wait with no limit for a capture being made (reexec cap set), it runs
         //! the transaction itself beside the worker; the first to finish wins, the loser's run is dropped.
         bool spec_race_serial{false};  // test hook: the node always races a serial capture (fold P7a)
-        //! --pass-ahead (needs the serial race and the re-speculation): while the pass races a tx, one walker runs the
-        //! txs after it on the version map; the pass tries what it made first (respec.hpp walk_ahead). Random: VALID `pa`.
-        bool pass_ahead{false}, pass_ahead_random{false};
+        //! Needs the serial race and the re-speculation: while the pass races a tx, one walker runs the txs after it
+        //! on the version map; the pass tries what it made first (respec.hpp walk_ahead).
+        bool pass_ahead{false};  // test hook: the node always walks ahead (fold P8a)
         //! With reuse on: a field is compared only where the transaction
         //! observed it. EIP-7702 authorizations no longer make every field of every
         //! account exact (the authorities' nonces still are), and the sender's

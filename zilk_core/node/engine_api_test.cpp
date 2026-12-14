@@ -1102,19 +1102,18 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         for (const auto& [name, field] : sw_fields) *field = next++;
         const std::string tail = respec_parts_json(out);
         const json parts = json::parse("{" + tail.substr(1) + "}");
-        CHECK(parts.size() == fields.size() + sw_fields.size());
+        CHECK(parts.size() == fields.size() + sw_fields.size() + 2);  // + the wait's share, below
         for (const auto& [name, field] : sw_fields) {
             INFO("respec_" + name);
             REQUIRE(parts.contains("respec_" + name));
             CHECK(parts["respec_" + name] == *field);
         }
-        // After the late sweep's figures, before the third round's.
-        CHECK(tail.ends_with("\"respec_sw_jobs_us\":" + std::to_string(r.sw_jobs_us)));
+        // After the late sweep's figures, before the third round's: the barrier wait's share.
+        CHECK(tail.ends_with("\"respec_sw_wait_us\":" + std::to_string(r.sw_wait_us)));
     }
-    SECTION("the sweep's wait figures, with --sweep-in-wait on a metered sweep") {
-        // --sweep-in-wait: what the barrier's wait prepared and its wall there, after the sweep's split.
+    SECTION("the sweep's wait figures, after a metered sweep") {
+        // What the barrier's wait prepared and its wall there, after the sweep's split.
         r.sw = 1;
-        out.sweep_in_wait_arm = true;
         r.sw_wait_txs = 9;
         r.sw_wait_us = 4242;
         const std::string tail = respec_parts_json(out);
@@ -1124,15 +1123,10 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         CHECK(parts["respec_sw_wait_us"] == r.sw_wait_us);
         CHECK(tail.ends_with("\"respec_sw_wait_us\":" + std::to_string(r.sw_wait_us)));
     }
-    SECTION("no wait figures without the arm, a metered sweep or not") {
+    SECTION("no wait figures without a metered sweep") {
         r.sw = 0;
-        out.sweep_in_wait_arm = true;
         const std::string tail = respec_parts_json(out);
         CHECK(tail.find("respec_sw_wait") == std::string::npos);
-        r.sw = 1;
-        out.sweep_in_wait_arm.reset();
-        const std::string tail2 = respec_parts_json(out);
-        CHECK(tail2.find("respec_sw_wait") == std::string::npos);
     }
 }
 
@@ -1297,7 +1291,6 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(pc.read_memo);  // 12-11 judge2: -1.49 ms/blk of the CL-visible total
     CHECK(node_defaults::kPayloadScan);
     CHECK(node_defaults::kSharedCodeCache);
-    CHECK_FALSE(pc.respec_late_sweep_random);
     CHECK_FALSE(pc.fold_parts_random);
 }
 

@@ -1,9 +1,8 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! Per-block / per-request random arms for live A/B (--exec-start-cap random, --respec-late-sweep random,
-//! --respec-job-gas random, --payload-scan random). Each knob hashes its own salt, so the draws are independent of
-//! one another.
+//! Per-block / per-request random arms for live A/B (--exec-start-cap random, --payload-scan random, --warm-reads
+//! random, --spec-scout random). Each knob hashes its own salt, so the draws are independent of one another.
 
 #pragma once
 
@@ -25,13 +24,8 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
 //! Every arm's salt, in one list: a salt added anywhere else escapes the check below that no two are equal
 //! (two arms on one salt draw the same coin for every block: 12-13, nocap-adapt = serial-race).
 #define Z6M_ARM_SALTS(X) \
-    X(kLateSweepSalt, 0xa5a5c3c3f0f01234ull) \
     X(kPayloadScanSalt, 0x5bd1e9955bd1e995ull) \
     X(kNoteAfterSalt, 0x7d4c91ba2f6e8a53ull) \
-    X(kMap3AsyncSalt, 0x7f4a7c159e3779b9ull) \
-    X(kFedDeferSalt, 0x2545f4914f6cdd1dull) \
-    X(kFixedOffSalt, 0x9fb21c651e98df25ull) \
-    X(kJobGasSalt, 0x2d358dccaa6c78a5ull) \
     X(kFoldPartsSalt, 0x9b05688c2b3e6c1full) \
     X(kRebaseAcctSalt, 0x2f8a3d5c14e9b067ull) \
     X(kScoutSalt, 0x61c8864680b583ebull) \
@@ -39,9 +33,7 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
-    X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
-    X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
-    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
+    X(kCapAdaptAbSalt, 0x3189275bf169f598ull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
 Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
 #undef Z6M_ARM_SALT_DEF
@@ -61,8 +53,6 @@ constexpr bool salts_distinct() noexcept {
 static_assert(arm_draw_detail::salts_distinct(), "two arms share a salt");
 #undef Z6M_ARM_SALTS
 
-//! --respec-late-sweep random: the block's arm (1 = sweep kept going).
-inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
 //! --exec-start-cap random: the block's index into the levels (its own coin, independent of the other arms).
 inline uint64_t exec_start_cap_arm(uint64_t block_number, uint64_t n) noexcept {
     return splitmix64(block_number ^ kExecStartCapSalt) % n;
@@ -74,14 +64,6 @@ inline uint64_t cap_adapt_coin(uint64_t block_number) noexcept { return splitmix
 inline bool cap_adapt_ab_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kCapAdaptAbSalt) & 1) != 0;
 }
-//! --map3-async random: the block's arm (1 = the third round's map is filled off the engine thread).
-inline bool map3_async_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kMap3AsyncSalt) & 1) != 0; }
-//! --fed-defer random: the block's arm (1 = the fed hook's third-round supersede waits for map3_'s readers).
-inline bool fed_defer_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFedDeferSalt) & 1) != 0; }
-//! --fixed-off-path random: the block's arm (1 = parked commit worker, recorders swapped).
-inline bool fixed_off_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFixedOffSalt) & 1) != 0; }
-//! --respec-job-gas random: the block's arm (1 = used).
-inline bool job_gas_used_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kJobGasSalt) & 1) != 0; }
 //! --rebase-acct random: the block's arm (1 = the flat probe stores of the account path).
 inline bool rebase_acct_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kRebaseAcctSalt) & 1) != 0; }
 //! --fold-parts random: the block's arm (1 = large early folds run as parts).
@@ -95,11 +77,6 @@ inline bool scout_budget_arm(uint64_t block_number) noexcept {
 //! --warm-reads random: the block's arm (1 = the read-only keys warm after the reply).
 inline bool warm_reads_late_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWarmReadsSalt) & 1) != 0;
-}
-inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kPassAheadSalt) & 1) != 0; }
-//! --sweep-in-wait random: the block's arm (1 = the plan's sweep prepares the published captures in the barrier's wait).
-inline bool sweep_in_wait_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kSweepInWaitSalt) & 1) != 0;
 }
 //! --payload-scan random: the arm (1 = scanned) of the request with this counter value.
 inline bool payload_scan_arm(uint64_t request_counter) noexcept {

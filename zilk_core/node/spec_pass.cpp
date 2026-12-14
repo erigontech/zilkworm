@@ -808,7 +808,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         reuse_table->race_reexec_max_gas = spec_race ? cfg.spec_race_reexec_max_gas : 0;
         reuse_table->race_run_cap_us = cfg.spec_race_run_cap_us;
         reuse_table->serial_race = spec_race && cfg.spec_race_reexec_max_gas != 0 && cfg.spec_race_serial;
-        if (cfg.pass_ahead_random) out.pa_arm = pass_ahead_for(cfg, block.header.number);
         reuse_table->per_field = cfg.reuse_per_field;
         if (!spec_race) probe::hit(probe::kRaceOff);
         else if (!reuse_table->serial_race) probe::hit(probe::kSerialRaceOff);
@@ -864,7 +863,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         out.cap_bucket = cap_choice.bucket;
         if (cap_choice.us) out.cap_level = cap_choice.level;
     }
-    if (cfg.respec_late_sweep_random) out.late_sweep_arm = late_sweep_for(cfg, block.header.number);
     if (asked_us) release_cap_us = *asked_us;
     else if (spec_race) release_cap_us = 4000;
     t_stage0 = t_pre;
@@ -872,18 +870,17 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // --sweep-in-wait: the set-up and the published captures' preparing (RespecRun::sweep_wait)
     // run in the barrier's wait; the sweep's steps at the release apply what was prepared, in the same
     // order and with the same predictions, so the plan is the flag-off one.
-    const bool sw = sweep_in_wait_for(cfg, block.header.number);
+    const bool sw = cfg.sweep_in_wait;
     const bool early = respec_enabled(cfg) && spawned > 0 && reuse_table.has_value() && respec_pool != nullptr && sw;
     const bool sw_wait = early && sw;
-    if (cfg.sweep_in_wait || cfg.sweep_in_wait_random) out.sweep_in_wait_arm = sw_wait;
     if (early) {
         const bool map3_async =
-            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
+            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.map3_async;
         const bool fed_defer =
-            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
+            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.fed_defer;
         respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
-        respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
+                       cfg.respec_late_sweep && spec_race, map3_async, fed_defer);
+        respec->set_job_gas_by_used(cfg.respec_job_gas_used);
         respec->set_sweep_in_wait(sw_wait);
         reuse_table->round_two_limit = cfg.respec_wait_limit_us;
         reuse_table->round_two_budget = cfg.respec_wait_budget_us;
@@ -954,17 +951,14 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             // so every capture the plan can have is published, and a sweep kept going would find nothing to
             // revisit -- the flag stands down for the block.
             const bool map3_async =
-                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
-            if (cfg.map3_async_random) out.map3_async_arm = map3_async;
+                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.map3_async;
             const bool fed_defer =
-                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
-            if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
-            if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
+                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.fed_defer;
             if (!respec) {  // no --respec: the whole plan here, as always
                 probe::hit(probe::kRespecLate);
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                              late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
-                respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
+                              cfg.respec_late_sweep && spec_race, map3_async, fed_defer);
+                respec->set_job_gas_by_used(cfg.respec_job_gas_used);
                 reuse_table->round_two_limit = cfg.respec_wait_limit_us;
                 reuse_table->round_two_budget = cfg.respec_wait_budget_us;
                         respec->plan();
@@ -974,12 +968,12 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             auto& run = *respec;
             out.us.respec.mode = 1;
             (void)launch_respec(run);
-            const bool pa = reuse_table->serial_race && pass_ahead_for(cfg, block.header.number);
-            if (!(late_sweep_for(cfg, block.header.number) && spec_race)) probe::hit(probe::kLateSweepOff);
+            const bool pa = reuse_table->serial_race && cfg.pass_ahead;
+            if (!(cfg.respec_late_sweep && spec_race)) probe::hit(probe::kLateSweepOff);
             if (!map3_async) probe::hit(probe::kMap3Off);
             if (!fed_defer) probe::hit(probe::kFedOff);
             if (!pa) probe::hit(probe::kPassAheadOff);
-            if (job_gas_used_for(cfg, block.header.number)) probe::hit(probe::kJobGasUsed);
+            if (cfg.respec_job_gas_used) probe::hit(probe::kJobGasUsed);
             if (cfg.respec_rounds < 3) probe::hit(probe::kRoundsLt3);
             if (pa) {
                 reuse_table->enable_ahead();

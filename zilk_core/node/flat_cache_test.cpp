@@ -3724,7 +3724,7 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on applies the state the flag-off 
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
 
-    uint64_t number = 1;
+    uint64_t number = 1, waited = 0;  // waited: the captures the on-rigs prepared in the barrier
     auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
         const auto parent = off.header(number);
         REQUIRE(parent == on.header(number));
@@ -3741,11 +3741,10 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on applies the state the flag-off 
         CHECK(a.state_root == b.state_root);
         CHECK(off.witness(number) == on.witness(number));
         CHECK_FALSE(off.witness(number).empty());
-        CHECK_FALSE(a.sweep_in_wait_arm.has_value());  // the flag-off line has no arm
-        if (!txs.empty()) {  // a launch with nothing to speculate returns before the arm
-            REQUIRE(b.sweep_in_wait_arm.has_value());
-            CHECK(*b.sweep_in_wait_arm == true);
+        CHECK(a.us.respec.sw_wait_txs == 0);  // the flag-off run prepares nothing in the wait
+        if (!txs.empty()) {  // a launch with nothing to speculate returns before the plan
             CHECK(b.us.respec.sw_wait_txs <= txs.size());  // what the wait prepared is the block's captures
+            waited += b.us.respec.sw_wait_txs;
         }
         return b;
     };
@@ -3764,6 +3763,7 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on applies the state the flag-off 
 
     run(fund, {});
     for (int blk = 0; blk < 6; ++blk) run({}, chained(30 + rng() % 12));
+    CHECK(waited > 0);  // the slow workers publish while the barrier holds, so the wait prepared captures
 }
 
 // --sweep-in-wait with node A's live flags (--spec-race + --respec-late-sweep): the plan's steps apply the captures
@@ -3796,7 +3796,7 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on, the race and the late sweep ap
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < signers.size(); ++i) fund.push_back({i, 1000 + i, signers[i].address, 1'000'000'000});
 
-    uint64_t number = 1;
+    uint64_t number = 1, waited = 0;  // waited: the captures the on-rigs prepared in the barrier
     auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs) {
         const auto parent = off.header(number);
         REQUIRE(parent == on.header(number));
@@ -3812,13 +3812,12 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on, the race and the late sweep ap
         CHECK(a.state_root == b.state_root);
         CHECK(off.witness(number) == on.witness(number));
         CHECK_FALSE(off.witness(number).empty());
-        CHECK_FALSE(a.sweep_in_wait_arm.has_value());
+        CHECK(a.us.respec.sw_wait_txs == 0);  // the flag-off run prepares nothing in the wait
         if (!txs.empty()) {  // a launch with nothing to speculate returns before the plan
             CHECK(a.us.respec.mode == 1);  // the race launches every plan
             CHECK(b.us.respec.mode == 1);
-            REQUIRE(b.sweep_in_wait_arm.has_value());
-            CHECK(*b.sweep_in_wait_arm == true);
             CHECK(b.us.respec.sw_wait_txs <= txs.size());
+            waited += b.us.respec.sw_wait_txs;
         }
         return b;
     };
@@ -3837,6 +3836,7 @@ TEST_CASE("BlockPipeline with --sweep-in-wait on, the race and the late sweep ap
 
     run(fund, {});
     for (int blk = 0; blk < 6; ++blk) run({}, chained(30 + rng() % 12));
+    CHECK(waited > 0);  // the slow workers publish while the barrier holds, so the wait prepared captures
 }
 
 TEST_CASE("BlockPipeline with the re-speculation: threads that are slow, or never run, change nothing", "[node][respec][pipeline]") {
@@ -5384,7 +5384,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_late_txs",
                                           "respec_late_queued", "respec_late_us",
                                           "respec_sw", "respec_sw_pred_us", "respec_sw_add_us", "respec_sw_deps_us",
-                                          "respec_sw_jobs_us"};
+                                          "respec_sw_jobs_us", "respec_sw_wait_txs", "respec_sw_wait_us"};
     const auto peak = std::find(parts.begin(), parts.end(), "warm_wr_mf");  // the last of the warming's (--warm-reads)
     REQUIRE(peak != parts.end());
     REQUIRE(parts.end() - peak > static_cast<std::ptrdiff_t>(respec.size()) + 1);

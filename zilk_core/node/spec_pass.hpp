@@ -112,35 +112,6 @@ inline bool respec_enabled(const BlockPipeline::Config& c) noexcept {
 }
 
 
-//! The block's late-sweep arm: the flag, or under --respec-late-sweep random a draw by the number (independent of the cap's).
-inline bool late_sweep_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.respec_late_sweep_random ? late_sweep_arm(number) : c.respec_late_sweep;
-}
-
-//! The block's sweep-in-wait arm: the flag, or under --sweep-in-wait random a draw by the number.
-inline bool sweep_in_wait_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.sweep_in_wait_random ? sweep_in_wait_arm(number) : c.sweep_in_wait;
-}
-
-//! The block's pass-ahead arm: the flag, or under --pass-ahead random a draw by the number.
-inline bool pass_ahead_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.pass_ahead_random ? pass_ahead_arm(number) : c.pass_ahead;
-}
-
-//! The block's map3-async arm: the flag, or under --map3-async random a draw by the number.
-inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.map3_async_random ? map3_async_arm(number) : c.map3_async;
-}
-
-//! The block's fed-defer arm: the flag, or under --fed-defer random a draw by the number.
-inline bool fed_defer_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.fed_defer_random ? fed_defer_arm(number) : c.fed_defer;
-}
-
-//! The block's job-gas arm: the flag, or under --respec-job-gas random a draw by the number (1 = used).
-inline bool job_gas_used_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.respec_job_gas_random ? job_gas_used_arm(number) : c.respec_job_gas_used;
-}
 
 //! The block's --warm-reads arm (1 = the read-only paths warm after the reply), a draw by the number under random.
 inline bool warm_reads_late_for(const BlockPipeline::Config& c, uint64_t number) noexcept {

@@ -373,7 +373,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the serial pass's lap meter is always on: 0.02 ms a block, and the analysis ranks the re-executions by it"},
     {"--fa-episode-us", "#", nullptr, "the episode label's threshold is 1500 us (the record's value)"},
     {"--sweep-meter", "on,off", nullptr,
-     "the plan sweep's split is always metered: 0.013 ms a block on the rig, and sweep-in-wait's map part reads it"},
+     "the plan sweep's split is always metered: 0.013 ms a block on the rig, and the map part of the barrier wait reads it"},
     {"--pool-warm-dump", "#", nullptr, "the pool's warm selection is dumped every 10 heads (the record's value)"},
     {"--log-detail", "on,off", nullptr,
      "the VALID line is always the full one: every analysis tool (judge2, blockdb, the dashboard) reads its members"},
@@ -458,6 +458,31 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--spec-race-reexec-max-gas", "500000", nullptr,
      "from the record's 500000 gas up a transaction nobody has begun is waited for, and a capture being made "
      "with no limit but the safety cap"},
+    // Fold P8a (2026-12-14): the re-speculation's fold-on flags; each value is the record's. The Config members
+    // stay as test hooks, so the booleans accept every spelling the old rigs and arm files used.
+    {"--respec-threads", "#", nullptr,
+     "the re-speculation's threads are the record's 8, kept for life, each with a reader slot"},
+    {"--respec-wait-us", "#", nullptr,
+     "the serial pass waits the record's 1000 us for a capture a thread is making, and 6000 us in all "
+     "for a block"},
+    {"--respec-rounds", "#", nullptr, "the re-speculation runs the record's 3 rounds"},
+    {"--respec-late-sweep", "on,off,random", nullptr,
+     "with the race the plan's sweep is kept going after the cap (on): a first capture that publishes "
+     "late is predicted and queued on a thread of the re-speculation's pool"},
+    {"--sweep-in-wait", "on,off,random", nullptr,
+     "the plan's set-up and the published first captures' writes are prepared in the barrier's wait (on)"},
+    {"--map3-async", "on,off,random", nullptr,
+     "the third round's map is filled by a job of the re-speculation's pool (on)"},
+    {"--fed-defer", "on,off,random", nullptr,
+     "the fed hook's twice-updated supersede always runs on the third round's reader (on)"},
+    {"--fixed-off-path", "on,off,random", nullptr,
+     "the commit runs on one parked worker and the recorders are freed after the reply (on)"},
+    {"--pass-ahead", "on,off,random", nullptr,
+     "while the pass races a transaction, one thread walks the ones after it on the version map and "
+     "the pass checks what it made first (on)"},
+    {"--respec-job-gas", "limit,used,random", nullptr,
+     "what must be under 3 M gas for a re-run is the gas the transaction declares (limit); the used "
+     "spelling was a near-miss, never re-run"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -778,63 +803,6 @@ void usage() {
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
         "                         Needs --reuse-speculation shadow or on and\n"
         "                         no --exec-start-cap-us\n"
-        "  --respec-threads <n>   threads for it (default 8), kept for life, each with a reader\n"
-        "                         slot\n"
-        "  --respec-wait-us <n>   the serial pass waits for a second capture that a thread is\n"
-        "                         making at most <n> us (default 1000), and 6 times that in all\n"
-        "                         for a block, then executes the transaction itself; one that no\n"
-        "                         thread has started is not waited for\n"
-        "  --respec-late-sweep <on|off|random>\n"
-        "                         with the race, keep the plan's sweep going after the cap\n"
-        "                         (default on): a first capture that publishes late is predicted\n"
-        "                         and queued as it comes, on a thread of the re-speculation's pool\n"
-        "                         beside its workers, instead of the serial pass executing the\n"
-        "                         transaction for having no prediction. Every capture the sweep\n"
-        "                         grows the plan by is checked like any other: a late or wrong\n"
-        "                         prediction wastes work, never the block. random: each block draws\n"
-        "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
-        "  --sweep-in-wait <on|off|random>\n"
-        "                         the plan's set-up and, in the same barrier wait, the writes of every\n"
-        "                         first capture that has published are prepared for the version map;\n"
-        "                         the sweep at the release applies them in transaction order and\n"
-        "                         predicts as it always does, so the plan is the flag-off one.\n"
-        "                         Needs --respec. Default on; random: per block, VALID line\n"
-        "                         sweep_in_wait 0/1, us.parts respec_sw_wait_txs/sw_wait_us\n"
-        "  --respec-job-gas <limit|used|random>\n"
-        "                         what must be under 3 M gas for a transaction to be run again:\n"
-        "                         the gas it declares (default limit) or the gas its first\n"
-        "                         capture used (used). Changes what is run, never what is\n"
-        "                         applied; used/random are refused with --respec off. random: draws\n"
-        "                         limit/used (a hash of its number); its VALID line has job_gas 0/1\n"
-        "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
-        "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
-        "                         second captures the serial pass\n"
-        "                         is predicted to find stale are run again too, against the state\n"
-        "                         the second captures leave (the twice-updated overlay), and the\n"
-        "                         serial pass tries that third capture where the second one failed,\n"
-        "                         before it falls back to executing the transaction. The third\n"
-        "                         round runs on the same threads as the second, once they have\n"
-        "                         drained it, and its waits share the second's budget, so nothing\n"
-        "                         here can stretch a payload beyond that budget; a third capture\n"
-        "                         that fails or is missing falls back exactly as without it\n"
-        "  --map3-async <on|off|random>\n"
-        "                         fill the third round's map (respec.hpp map3_) on a task of the\n"
-        "                         re-speculation's pool, in the sweep's transaction order, instead\n"
-        "                         of on the engine thread (default on); the third round and the\n"
-        "                         fed hook wait for it. No effect without --respec-rounds 3 and\n"
-        "                         the re-speculation. random: each block draws on/off (a hash of\n"
-        "                         its number); its VALID line has map3_async 0/1\n"
-        "  --fed-defer <on|off|random>\n"
-        "                         apply the fed hook's twice-updated supersede on the third round's\n"
-        "                         reader, not on the serial pass's thread (default on); the map the\n"
-        "                         second round reads is still superseded on the fed thread. No effect\n"
-        "                         without --respec-rounds 3 and the re-speculation. random: each\n"
-        "                         block draws on/off (a hash of its number); its VALID line has\n"
-        "                         fed_defer 0/1\n"
-        "  --fixed-off-path <on|off|random>\n"
-        "                         commit on one parked worker thread (no thread per block) and free\n"
-        "                         the witness/BAL recorders after the reply (default on). random:\n"
-        "                         each block draws on/off; its VALID line has fixed_off 0/1\n"
         "  --exec-start-cap-us <n> release the serial execution once the speculation has run <n>\n"
         "                         us; 0 = release at once (the workers run beside the serial pass).\n"
         "                         Counted from the start of the speculation stage (before its setup:\n"
@@ -863,12 +831,6 @@ void usage() {
         "                         on the captures that have published; the runs it\n"
         "                         starts for the rest are wasted, never wrong\n"
         "                         (default on)\n"
-        "  --pass-ahead <on|off|random>\n"
-        "                         with the serial race and the re-speculation: while\n"
-        "                         the pass races a transaction, one thread runs the ones\n"
-        "                         after it on the version map; the pass checks what it\n"
-        "                         made first (default on). random: per block, VALID pa\n"
-        "                         0/1; pa_* counters when armed\n"
         "  --note-after-reply <on|off|random>\n"
         "                         run a VALID block's post-execute bookkeeping -- the\n"
         "                         cgroup probe, the note counters, the pool's settled\n"
@@ -1017,30 +979,13 @@ int main(int argc, char** argv) {
     bool prefetch_skip_warmed = node_defaults::kPrefetchSkipWarmed;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
-    unsigned respec_threads = node_defaults::kRespecThreads;
-    bool respec_threads_given = false;
-    unsigned respec_wait_us = node_defaults::kRespecWaitUs;
-    bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
-    bool respec_late_sweep_given = false;
-    bool respec_late_sweep_random = false;  // --respec-late-sweep random
-    bool sweep_in_wait = node_defaults::kSweepInWait, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
+    constexpr unsigned respec_threads = node_defaults::kRespecThreads;  // the record's 8, kept for life
+    constexpr unsigned respec_wait_us = node_defaults::kRespecWaitUs;  // the record's 1000 us for one capture, 6000 us for a block
     bool read_memo = node_defaults::kReadMemo;  // test hook: the node always reads the worker answers first (fold P5b)
-    bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
-    bool map3_async_given = false;
-    bool map3_async_random = false;  // --map3-async random
-    bool fed_defer = node_defaults::kFedDefer;  // --fed-defer: the fed hook's third-round supersede runs on map3's reader
-    bool fed_defer_given = false;
-    bool fed_defer_random = false;  // --fed-defer random
-    std::optional<Knob> fixed_off_path;  // --fixed-off-path
     bool spec_race_serial = node_defaults::kSpecRaceSerial;  // test hook: the node always races a serial capture (fold P7a)
-    std::optional<Knob> pass_ahead;        // --pass-ahead
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
-    bool respec_job_gas_used = false;    // --respec-job-gas used
-    bool respec_job_gas_given = false;
-    bool respec_job_gas_random = false;  // --respec-job-gas random
     std::optional<Knob> rebase_acct;  // --rebase-acct: the account path's probes in the flat stores
-    unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
-    bool respec_rounds_given = false;
+    constexpr unsigned respec_rounds = node_defaults::kRespecRounds;  // the record's 3
     size_t node_cache_mb = node_defaults::kNodeCacheMb;
 std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string flat_cache_persist;  // --flat-cache-persist <dir>; empty = off
@@ -1277,51 +1222,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else { std::fprintf(stderr, "--respec: on or off\n"); return 2; }
             respec_given = true;
         }
-        else if (a == "--respec-threads") {
-            if (!num("--respec-threads", respec_threads, 0, kMaxThreads)) return 2;
-            respec_threads_given = true;
-        }
-        else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
-        else if (a == "--respec-late-sweep") {
-            const std::string v = next("--respec-late-sweep");
-            const auto k = parse_knob(v, true);
-            if (!k) { std::fprintf(stderr, "--respec-late-sweep: on, off or random\n"); return 2; }
-            respec_late_sweep = *k == Knob::On;
-            respec_late_sweep_random = *k == Knob::Random;
-            respec_late_sweep_given = true;
-        }
-        else if (a == "--sweep-in-wait") {
-            const std::string v = next("--sweep-in-wait");
-            const auto k = parse_knob(v, true);
-            if (!k) { std::fprintf(stderr, "--sweep-in-wait: on, off or random\n"); return 2; }
-            sweep_in_wait = *k == Knob::On;
-            sweep_in_wait_random = *k == Knob::Random;
-            sweep_in_wait_given = true;
-        }
-        else if (a == "--map3-async") {
-            const std::string v = next("--map3-async");
-            const auto k = parse_knob(v, true);
-            if (!k) { std::fprintf(stderr, "--map3-async: on, off or random\n"); return 2; }
-            map3_async = *k == Knob::On;
-            map3_async_random = *k == Knob::Random;
-            map3_async_given = true;
-        }
-        else if (a == "--fed-defer") {
-            const std::string v = next("--fed-defer");
-            const auto k = parse_knob(v, true);
-            if (!k) { std::fprintf(stderr, "--fed-defer: on, off or random\n"); return 2; }
-            fed_defer = *k == Knob::On;
-            fed_defer_random = *k == Knob::Random;
-            fed_defer_given = true;
-        }
-        else if (a == "--fixed-off-path") {
-            fixed_off_path = parse_knob(next("--fixed-off-path"), true);
-            if (!fixed_off_path) { std::fprintf(stderr, "--fixed-off-path: on, off or random\n"); return 2; }
-        }
-        else if (a == "--pass-ahead") {
-            pass_ahead = parse_knob(next("--pass-ahead"), true);
-            if (!pass_ahead) { std::fprintf(stderr, "--pass-ahead: on, off or random\n"); return 2; }
-        }
         else if (a == "--rebase-acct") {
             rebase_acct = parse_knob(next("--rebase-acct"), true);
             if (!rebase_acct) { std::fprintf(stderr, "--rebase-acct: on, off or random\n"); return 2; }
@@ -1329,18 +1229,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--note-after-reply") {
             note_after_reply = parse_knob(next("--note-after-reply"), true);
             if (!note_after_reply) { std::fprintf(stderr, "--note-after-reply: on, off or random\n"); return 2; }
-        }
-        else if (a == "--respec-job-gas") {
-            const std::string v = next("--respec-job-gas");
-            if (v == "used") respec_job_gas_used = true;
-            else if (v == "limit") respec_job_gas_used = false;
-            else if (v == "random") { respec_job_gas_used = false; respec_job_gas_random = true; }
-            else { std::fprintf(stderr, "--respec-job-gas: limit, used or random\n"); return 2; }
-            respec_job_gas_given = true;
-        }
-        else if (a == "--respec-rounds") {
-            if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
-            respec_rounds_given = true;
         }
         else if (a == "--exec-start-cap") {
             const std::string v = next("--exec-start-cap");
@@ -1591,8 +1479,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0;
     if (respec_given && respec && reuse_mode == 0) {
         warn("--respec has no effect without --reuse-speculation shadow or on");
-    } else if (respec && respec_threads == 0 && respec_threads_given) {
-        warn("--respec has no effect with --respec-threads 0");
     } else if (respec_active) {
         if (spec_race && (respec_given || spec_race_given)) {
             warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
@@ -1601,36 +1487,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
                  "(--exec-start-cap-us releases it early)");
         }
-    }
-    if (respec_given && !respec && (respec_job_gas_used || respec_job_gas_random)) {
-        std::fprintf(stderr, "--respec-job-gas used or random needs the re-speculation: it is refused with --respec off\n");
-        return 2;
-    }
-    if (!respec &&
-        (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
-         respec_late_sweep_given || map3_async_given ||
-         fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
-        warn("--respec-threads, --respec-wait-us, --respec-rounds, "
-             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
-             "and --sweep-in-wait "
-             "have no effect without --respec on");
-    } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
-        warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
-             "--prewarm-threads above 1, --respec-threads above 0)");
-    }
-    if (map3_async_given && respec_rounds < 3) {
-        warn("--map3-async has no effect without --respec-rounds 3: the map it fills is the third round's");
-    }
-    if (fed_defer_given && respec_rounds < 3) {
-        warn("--fed-defer has no effect without --respec-rounds 3: the supersede it defers is the third round's");
-    }
-    if (respec_late_sweep_given && respec_active && (respec_late_sweep || respec_late_sweep_random) && !spec_race) {
-        warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
-             "worker, so every capture it can have is published, and a sweep kept going would find nothing "
-             "to revisit");
-    }
-    if (sweep_in_wait_given && (sweep_in_wait || sweep_in_wait_random) && !respec_active) {
-        warn("--sweep-in-wait has no effect without the re-speculation (--respec on)");
     }
     // The helper pool: the speculative workers and the other threads that serve the pass.
     if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
@@ -1762,7 +1618,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             std::fprintf(stderr,
                          "reader slots: this configuration keeps %llu threads reading the database for "
                          "life (helper pool %llu, re-speculation %llu, request workers %zu, the rest %llu) but it has "
-                         "%llu slots: lower --respec-threads or --workers\n",
+                         "%llu slots: lower --workers\n",
                          static_cast<unsigned long long>(held), static_cast<unsigned long long>(helpers),
                          static_cast<unsigned long long>(respec_held), workers,
                          static_cast<unsigned long long>(held - helpers - respec_held - workers),
@@ -1794,27 +1650,19 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
-    pc.respec_late_sweep = respec_late_sweep;
-    pc.respec_late_sweep_random = respec_late_sweep_random;
-    pc.sweep_in_wait = sweep_in_wait;
-    pc.sweep_in_wait_random = sweep_in_wait_random;
+    pc.respec_late_sweep = node_defaults::kRespecLateSweep;
+    pc.sweep_in_wait = node_defaults::kSweepInWait;
     pc.read_memo = read_memo;
     const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
     pc.note_after_reply = knob_or(note_after_reply, node_defaults::kNoteAfterReply) == Knob::On;
     pc.note_after_reply_random = note_after_reply == Knob::Random;
     pc.rebase_acct = knob_or(rebase_acct, node_defaults::kRebaseAcct) == Knob::On;
     pc.rebase_acct_random = rebase_acct == Knob::Random;
-    pc.map3_async = map3_async;
-    pc.map3_async_random = map3_async_random;
-    pc.fed_defer = fed_defer;
-    pc.fed_defer_random = fed_defer_random;
-    pc.fixed_off_path = knob_or(fixed_off_path, node_defaults::kFixedOffPath) == Knob::On;
-    pc.fixed_off_path_random = fixed_off_path == Knob::Random;
+    pc.map3_async = node_defaults::kMap3Async;
+    pc.fed_defer = node_defaults::kFedDefer;
+    pc.fixed_off_path = node_defaults::kFixedOffPath;
     pc.spec_race_serial = spec_race_serial;
-    pc.pass_ahead = knob_or(pass_ahead, node_defaults::kPassAhead) == Knob::On;
-    pc.pass_ahead_random = pass_ahead == Knob::Random;
-    pc.respec_job_gas_used = respec_job_gas_used;
-    pc.respec_job_gas_random = respec_job_gas_random;
+    pc.pass_ahead = node_defaults::kPassAhead;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
@@ -1900,13 +1748,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("emit_witness", pc.emit_witness);
         pr("exec_start_cap", static_cast<uint8_t>(pc.exec_start_cap));  // 0 fixed, 1 random, 2 adapt, 3 adapt-ab
         pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
-        pr("fed_defer", pc.fed_defer + 2 * pc.fed_defer_random);
-        pr("fixed_off_path", pc.fixed_off_path + 2 * pc.fixed_off_path_random);
+        pr("fed_defer", pc.fed_defer);
+        pr("fixed_off_path", pc.fixed_off_path);
         pr("flat_cache_bytes", pc.flat_cache_bytes);
         pr("fold_parts", pc.fold_parts + 2 * pc.fold_parts_random);
         pr("fold_warm", pc.fold_warm);
         pr("front_overlap", pc.front_overlap);
-        pr("map3_async", pc.map3_async + 2 * pc.map3_async_random);
+        pr("map3_async", pc.map3_async);
         pr("mdbx_lifo", node_defaults::kMdbxLifo);
         pr("mdbx_sync_every", mdbx_sync_every);
         pr("note_after_reply", pc.note_after_reply + 2 * pc.note_after_reply_random);
@@ -1923,9 +1771,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("read_memo", pc.read_memo);
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
         pr("respec", pc.respec);
-        pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
-        pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
-        pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
+        pr("respec_job_gas_used", pc.respec_job_gas_used);
+        pr("respec_late_sweep", pc.respec_late_sweep);
+        pr("sweep_in_wait", pc.sweep_in_wait);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
         pr("respec_wait_limit_us", pc.respec_wait_limit_us);
@@ -1937,7 +1785,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("spec_race", pc.spec_race);
         pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
         pr("spec_race_serial", pc.spec_race_serial);
-        pr("pass_ahead", pc.pass_ahead + 2 * pc.pass_ahead_random);
+        pr("pass_ahead", pc.pass_ahead);
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);

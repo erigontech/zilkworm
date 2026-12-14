@@ -340,10 +340,8 @@ std::string respec_parts_json(const BlockPipeline::Outcome& out) {
         put("sw_add_us", r.sw_add_us);
         put("sw_deps_us", r.sw_deps_us);
         put("sw_jobs_us", r.sw_jobs_us);
-        if (out.sweep_in_wait_arm) {  // --sweep-in-wait: what the barrier's wait prepared, and its wall there
-            put("sw_wait_txs", r.sw_wait_txs);
-            put("sw_wait_us", r.sw_wait_us);
-        }
+        put("sw_wait_txs", r.sw_wait_txs);  // the barrier wait's share (sweep-in-wait is on): what it prepared
+        put("sw_wait_us", r.sw_wait_us);
     }
     if (r.r3 != 0) {  // the third round ran for this block (--respec-rounds 3): its figures beside the second's
         put("r3", r.r3);
@@ -1171,7 +1169,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                  ",\"srace_ser_us\":" + std::to_string(job.out.srace->ser_us) +
                                                  ",\"srace_wkr_us\":" + std::to_string(job.out.srace->wkr_us)
                                            : std::string{}) +
-                                (job.out.pa_arm ? ",\"pa\":" + std::to_string(*job.out.pa_arm ? 1 : 0) : std::string{}) +
                                 (job.out.pa ? ",\"pa_walks\":" + std::to_string(job.out.pa->walks) +
                                                   ",\"pa_ran\":" + std::to_string(job.out.pa->ran) +
                                                   ",\"pa_kept\":" + std::to_string(job.out.pa->kept) +
@@ -1182,16 +1179,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                   ",\"pa_failed\":" + std::to_string(job.out.pa->failed) +
                                                   ",\"pa_us\":" + std::to_string(job.out.pa->busy_us)
                                             : std::string{}) +
-                                (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
-                                                    : std::string{}) +
-                                (job.out.map3_async_arm ? ",\"map3_async\":" + std::to_string(*job.out.map3_async_arm ? 1 : 0)
-                                                    : std::string{}) +
-                                (job.out.fed_defer_arm ? ",\"fed_defer\":" + std::to_string(*job.out.fed_defer_arm ? 1 : 0)
-                                                   : std::string{}) +
-                                (job.out.fixed_off_arm ? ",\"fixed_off\":" + std::to_string(*job.out.fixed_off_arm ? 1 : 0)
-                                                   : std::string{}) +
-                                (job.out.job_gas_arm ? ",\"job_gas\":" + std::to_string(*job.out.job_gas_arm ? 1 : 0)
-                                                   : std::string{}) +
                                 (job.out.fold_parts_arm ? ",\"fold_parts\":" + std::to_string(*job.out.fold_parts_arm ? 1 : 0) +
                                                               ",\"fold_parts_n\":" + std::to_string(job.out.us.fold_parts_n) +
                                                               ",\"fold_parts_engine\":" + std::to_string(job.out.us.fold_parts_engine)
@@ -1212,9 +1199,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                         : std::string{}) +
                                 (job.out.pcache_arm ? ",\"pcache\":" + std::to_string(*job.out.pcache_arm ? 1 : 0)
                                                     : std::string{}) +
-                                (job.out.sweep_in_wait_arm ? ",\"sweep_in_wait\":" +
-                                                             std::to_string(*job.out.sweep_in_wait_arm ? 1 : 0)
-                                                       : std::string{}) +
                                 (job.out.warm_reads_arm ? ",\"warm_reads\":" + std::to_string(*job.out.warm_reads_arm ? 1 : 0)
                                                         : std::string{}) +
                                 // --note-after-reply: 1 when the note work ran after the reply (the worker's wall is us.note_after_us).

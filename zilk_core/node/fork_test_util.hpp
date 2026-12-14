@@ -367,7 +367,7 @@ struct Rig {
                  bool catchup_commit_mem_auto = false, bool catchup_commit_batch_auto = false,
                  bool front_overlap = false, bool witness_defer = false, bool root_writes_only = false,
                  BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kOn,
-                 int fixed_off_path = 0,  // --fixed-off-path: 0 off, 1 on, 2 random
+                 int fixed_off_path = 0,  // Config::fixed_off_path: 0 off, nonzero on
                  const std::function<void(BlockPipeline::Config&)>& tune = {})
         : tmp{tag} {
         HostDb::Options o{};
@@ -404,8 +404,7 @@ struct Rig {
         pc.witness_defer = witness_defer;
         pc.root_writes_only = root_writes_only;
         pc.record_bal = record_bal;  // kOn: the tests read rows; kAuto gates on the block's revision
-        pc.fixed_off_path = fixed_off_path == 1;
-        pc.fixed_off_path_random = fixed_off_path == 2;
+        pc.fixed_off_path = fixed_off_path != 0;
         if (tune) tune(pc);
         pipe = std::make_unique<BlockPipeline>(*db, pc);
         pipe->refresh_head();
