@@ -2333,7 +2333,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 r.begin_us = us(respec->begin_ns());  // plan_begin's own: off the path under --sweep-in-wait
                 r.wait_us = static_cast<uint32_t>(std::min<uint64_t>(reuse_table->round_two_waited_us, UINT32_MAX));  // kept without the meter
                 r.check_us = us(reuse_table->ser[silkworm::SerialStats::kRespec].ns);                                // the meter's: 0 without it
-                r.late_txs = respec->late_txs();                r.late_txs = respec->late_txs();
+                r.late_txs = respec->late_txs();
                 r.late_queued = respec->late_queued();
                 r.late_us = us(respec->late_sweep_ns());
                 {  // the plan sweep's split, 1 marks it metered (us.parts respec_sw_*)
