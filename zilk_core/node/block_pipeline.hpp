@@ -355,7 +355,7 @@ class BlockPipeline {
         uint32_t spec_race_budget_us{6000};
         //! With the race on: from this gas limit up, a transaction nobody has begun is waited for too, and a
         //! capture a worker is making is waited for with no limit but the safety cap, none of it charged to the
-        //! block's budget (--spec-race-reexec-max-gas). 0 = today's bounds: the measured cost of the race was
+        //! block's budget. 0 = today's bounds: the measured cost of the race was
         //! the pass's re-execution of transactions the workers were running or about to run -- monsters among
         //! them, which it redid in full while reading cold what the worker was reading. Below the limit a
         //! transaction nobody has begun is still executed at once (mean reexec 284 us: cheaper than the wait).

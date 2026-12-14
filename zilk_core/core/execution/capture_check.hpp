@@ -95,7 +95,7 @@ class DiffIndex {
 //! not O(n * m).
 class AccountCheck {
   public:
-    //! `per_field` (--reuse-per-field): compare a field only where the transaction observed it. Without it a transaction with EIP-7702
+    //! `per_field`: compare a field only where the transaction observed it. Without it a transaction with EIP-7702
     //! authorizations compares every field of every account exactly (the authorities are recovered inside the execution), and the sender's
     //! balance is always exact. With it:
     //!  - a balance is exact only where the code observed it (balance_reads); every other is a delta;

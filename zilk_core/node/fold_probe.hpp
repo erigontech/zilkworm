@@ -32,7 +32,7 @@ enum Id : uint8_t {
     kRespecSkip,   // the re-speculation on, but not run for the block (respec mode 2)
     kReuseShadow,  // a reuse table in shadow mode (reuse-speculation 1)
     kRaceOff,      // a reuse table without the race
-    kSerialRaceOff,  // the race without the serial race (spec-race-serial off or reexec-max-gas 0)
+    kSerialRaceOff,  // the race without the serial race (no race, reexec max gas 0, or the test hook off)
     kPerFieldOff,  // a reuse table without per-field reuse
     kRebaseOff,    // a block without rebase-acct
     kFixedPathOff,  // a block without the fixed-off path

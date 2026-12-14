@@ -504,7 +504,7 @@ void SpecPass::worker(unsigned t) {
                     reuse_table->note_run_start(i, static_cast<uint64_t>(std::max<int64_t>(
                         0, std::chrono::duration_cast<std::chrono::microseconds>(t_s0 - t_launch0).count())));
                 }
-                // --spec-race-serial: the run stops if the pass finishes i first (kMarkCancelled).
+                // The serial race: the run stops if the pass finishes i first (kMarkCancelled).
                 const uint64_t gas0 = proc->cumulative_gas_used();
                 const bool ran = !scouting && reuse_table && reuse_table->serial_race && txn.authorizations.empty()
                                      ? proc->execute_transaction_watched(txn, r, reuse_table->mark(i),

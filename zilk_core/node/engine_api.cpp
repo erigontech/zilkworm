@@ -501,7 +501,7 @@ std::string race_tx_json(const BlockPipeline::Outcome& out) {
              ",\"us\":" + std::to_string(t.us) + "}";
     }
     j += ']';
-    // --spec-race-serial: the raced transactions, one row each: to 0 the pass's run was used
+    // the serial race: the raced transactions, one row each: to 0 the pass's run was used
     // (sel 0 cancelled, 1 tie), to 1 the worker's capture (sel 2); st, wr, us as race_tx's; af the loop's
     // time after the row's lap (us).
     j += ",\"raced_tx\":[";
@@ -1417,7 +1417,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"spec_last_index\":" + std::to_string(job.out.us.spec_last_index) +
                                 ",\"spec_exec_missing\":" + std::to_string(job.out.us.spec_exec_missing) +
                                 ",\"spec_await1_us\":" + std::to_string(job.out.us.spec_await1_us) +
-                                // The race's waits beside the budgeted ones (--spec-race-reexec-max-gas).
+                                // The race's waits beside the budgeted ones.
                                 ",\"spec_race_run_n\":" + std::to_string(job.out.us.spec_race_run_n) +
                                 ",\"spec_race_run_us\":" + std::to_string(job.out.us.spec_race_run_us) +
                                 ",\"spec_race_queued_n\":" + std::to_string(job.out.us.spec_race_queued_n) +

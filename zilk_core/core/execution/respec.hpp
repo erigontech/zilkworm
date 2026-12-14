@@ -265,7 +265,7 @@ class VersionMap {
 
     //! Predicts whether the capture of transaction `tx` holds on the state the earlier ones leave. Transactions must be
 //! predicted and then added in order, one after the other. `per_field`: the check the serial pass will make
-    //! (AccountCheck) under --reuse-per-field, which predicts the same way.
+    //! (AccountCheck) under per-field reuse, which predicts the same way.
     Prediction predict(uint32_t tx, const TxCapture& cap, const Transaction& txn, bool per_field = false) const {
         return predict_body(tx, cap, txn, per_field);
     }

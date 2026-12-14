@@ -119,7 +119,7 @@ struct Outcome {
         //! The pass's tail: when half and nine tenths of the captures had published (spec_t50_us/spec_t90_us).
         uint32_t spec_t50_us{0}, spec_t90_us{0};
         //! What the pass had to work through, its tail, the misses and the race's waits
-        //! (--spec-race, --spec-race-reexec-max-gas). Glossary: docs/host-exec/valid-line.md.
+        //! (--spec-race). Glossary: docs/host-exec/valid-line.md.
         uint32_t spec_max_chain_txs{0}, spec_max_chain_gas{0}, spec_max_tx_gas{0}, spec_straggler_ms{0};
         uint32_t spec_last_index{0}, spec_exec_missing{0}, spec_await1_us{0};
         uint32_t spec_race_run_n{0}, spec_race_queued_n{0}, spec_race_fallback_n{0}, spec_race_run_caps{0};
@@ -362,7 +362,7 @@ struct Outcome {
     //! race / no-capture meter: one row per transaction the serial pass ran with no capture or
     //! waited for (ReuseTable::Stats::RaceRow).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> race_rows;
-    //! --spec-race-serial: one row per raced transaction (cls 2, to and sel set).
+    //! The serial race: one row per raced transaction (cls 2, to and sel set).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> raced_rows;
     //! chain meter: the respec plan's predicted-conflict graph (RespecRun::ChainGraph) joined with
     //! reexec_tx. *_us by Rx class: a row's gas at its class's us/gas. in_*: rows in a component; uin_*: in a ucomp.
@@ -510,7 +510,7 @@ struct Outcome {
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
     //! otherwise.
     std::optional<bool> warm_reads_arm;
-    //! --spec-race-serial on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
+    //! The serial race on this block: races begun, won by the pass / the worker, ties (pass's run used, worker done
     //! before the cancel), worker runs dropped, the pass's run time in races it won or tied / lost (us).
     struct SerialRace {
         uint32_t n{0}, ser{0}, wkr{0}, tie{0}, dropped{0};

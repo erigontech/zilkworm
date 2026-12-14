@@ -507,14 +507,14 @@ class ReuseTable {
             uint32_t reads_at{0};
             uint8_t pool{0}, waited{0};
             uint32_t us{0};
-            uint8_t to{0};     //!< --spec-race-serial: 0 the pass's run was used, 1 the worker's capture
+            uint8_t to{0};     //!< the serial race: 0 the pass's run was used, 1 the worker's capture
             uint8_t sel{0};    //!< 0 cancelled, 1 tie (the pass's run ended first), 2 published
-            uint32_t after{0};  //!< --spec-race-serial: the loop's time after this row's lap, us
+            uint32_t after{0};  //!< the serial race: the loop's time after this row's lap, us
         };
         std::vector<RaceRow> race_rows;
-        //! --spec-race-serial: one row per raced transaction (cls 2), in tx order.
+        //! the serial race: one row per raced transaction (cls 2), in tx order.
         std::vector<RaceRow> raced_rows;
-        //! --spec-race-serial meter: the steady ns each transaction loop lap began at.
+        //! the serial race's meter: the steady ns each transaction loop lap began at.
         std::vector<int64_t> lap_start_ns;
         std::string first_mismatch;
         //! Which observation failed, by "A:<addr>:<field>" or "S:<addr>" (diagnostics).
@@ -624,7 +624,7 @@ class ReuseTable {
         return true;
     }
 
-    // ---- --spec-race-serial: the pass runs a transaction a worker is making instead of waiting for it ----------------
+    // ---- the serial race: the pass runs a transaction a worker is making instead of waiting for it ----------------
     //! The mark a raced run watches: the pass's run aborts when it reads kPublished, the worker's when kCancelled.
     const std::atomic<uint8_t>* mark(size_t i) const noexcept { return &ready_[i]; }
     static constexpr uint8_t kMarkPublished = 2, kMarkCancelled = 4;
@@ -694,7 +694,7 @@ class ReuseTable {
     //! taken, it is waited for as one being made. What the worker publishes behind the pass is never read, so a
     //! wait can only save work.
     //! nullptr: none, now or ever.
-    //! `race_it` (--spec-race-serial): where a capture being made would be waited for with no limit, *race_it is set and
+    //! `race_it` (the serial race): where a capture being made would be waited for with no limit, *race_it is set and
     //! nullptr returned: the pass runs the transaction itself beside the worker.
     TxCapture* capture_for_serial(size_t i, std::chrono::microseconds limit, uint64_t gas_limit,
                                   bool* race_it = nullptr) noexcept {
@@ -1177,7 +1177,7 @@ class ReuseTable {
     uint64_t race_budget_us{6000};
     uint64_t race_waited_us{0};  //!< serial side: total time spent in capture_for_serial
     //! The gas limit from which the serial pass waits for a queued transaction instead of executing it at once
-    //! (--spec-race-reexec-max-gas); 0: it never does, and a capture being made is waited for within
+    //! 0: it never does, and a capture being made is waited for within
     //! race_limit_us and the block's budget, as before this existed. With it, a capture a worker is making is
     //! waited for without a limit of its own (the safety cap below is all that bounds it) and none of it is
     //! charged to the budget: the pass's re-execution of a transaction a worker is running is what made the race
@@ -1249,7 +1249,7 @@ class ReuseTable {
         }
     }
 
-    //! Serial side, --spec-race-serial: one row for a raced transaction. to 0: the pass's run was used (sel 0 the
+    //! Serial side of the race: one row for a raced transaction. to 0: the pass's run was used (sel 0 the
     //! worker was cancelled, 1 a tie); to 1: the worker's capture won (sel 2). gas: what the used run spent.
     void note_raced(size_t i, uint8_t to, uint8_t sel, uint64_t gas, uint32_t us) noexcept {
         try {
