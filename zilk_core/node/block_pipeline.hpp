@@ -26,7 +26,6 @@
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/block_outcome.hpp>
-#include <zilk_core/node/cap_adapt.hpp>
 #include <zilk_core/node/nocap_ahead.hpp>
 #include <zilk_core/node/ancestor_cache.hpp>
 #include <zilk_core/node/absence_filter.hpp>
@@ -312,17 +311,10 @@ class BlockPipeline {
         //! are dropped whole (the fallback the tests compare against).
         bool cache_targeted_unwind{false};
         bool pool_fill_keep{false};  // test hook: the node always keeps a pool round's fills (fold P5b)
-        //! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from CapAdapt's
-        //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
-        //! fixed 2000 us control): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
-        CapMode exec_start_cap{CapMode::kFixed};
-        //! --exec-start-cap adapt/adapt-ab: where the learner's table persists across restarts (the --cache-persist
-        //! dir's cap-adapt.bin, which the CLI derives). Empty = no persistence.
-        std::string exec_cap_table;
         //! Release the serial execution once the speculative pass has run this long, instead of waiting for the
-        //! slowest worker; the rest keep running alongside it (--exec-start-cap-us). Every cap is counted from
-        //! the start of the speculation stage (before its setup; us.spec_setup is the part of it before the launch). 0 = release at once, the
-        //! workers run beside the serial pass. Unset: the race's 4 ms, when the race is on.
+        //! slowest worker; the rest keep running alongside it. Every cap is counted from the start of the
+        //! speculation stage (before its setup; us.spec_setup is the part of it before the launch). 0 = release
+        //! at once, the workers run beside the serial pass. Test hook: the node uses kExecStartCapUs with the race.
         std::optional<uint32_t> exec_start_cap_us;
         //! Keep what the speculative pass produced per transaction and let the
         //! serial pass check it: 0 = off, 1 = shadow (validate, execute anyway
@@ -764,12 +756,6 @@ class BlockPipeline {
     //! that fails part-way leaves it as a cold start left it (empty, tagged).
     SharedNodesIo load_shared_nodes(const std::filesystem::path& dir);
 
-    //! --exec-start-cap adapt/adapt-ab: the learner's table across a restart (CapAdapt::load: a corrupt file
-    //! leaves a fresh table and says why). Load startup only, before the engine serves a payload; save at stop
-    //! and every 100 blocks (the engine's own thread), after it has stopped serving.
-    bool load_cap_adapt(const std::filesystem::path& file, std::string& why);
-    bool save_cap_adapt(const std::filesystem::path& file, std::string& why);
-
     //! Streams the shared node cache into <dir>, tagged with the head it is at,
     //! and deletes the dumps of other heads. Shutdown only, after the engine has
     //! stopped serving: the shards are read while nothing can fill or move them.
@@ -1062,7 +1048,6 @@ class BlockPipeline {
     //! take the readers from it.
     std::unique_ptr<CertainPrefetch> certain_;
     std::unique_ptr<BlockReadMemo> read_memo_;  //!< null off
-    CapAdapt cap_adapt_;  //!< --exec-start-cap adapt: the per-(gas bucket, level) scores, carried across blocks
     //! --spec-scout auto: ScoutAuto::pack of the state scout_auto_step keeps over the blocks so far.
     std::atomic<uint64_t> scout_auto_{0};
     std::mutex certain_skip_mu_;

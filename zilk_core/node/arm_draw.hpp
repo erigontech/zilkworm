@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! Per-block / per-request random arms for live A/B (--exec-start-cap random, --payload-scan random, --warm-reads
+//! Per-block / per-request random arms for live A/B (--payload-scan random, --warm-reads
 //! random, --spec-scout random). Each knob hashes its own salt, so the draws are independent of one another.
 
 #pragma once
@@ -30,10 +30,7 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kRebaseAcctSalt, 0x2f8a3d5c14e9b067ull) \
     X(kScoutSalt, 0x61c8864680b583ebull) \
     X(kScoutBudgetSalt, 0x2545f4914f6cd917ull) \
-    X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
-    X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
-    X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
-    X(kCapAdaptAbSalt, 0x3189275bf169f598ull)
+    X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
 Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
 #undef Z6M_ARM_SALT_DEF
@@ -53,17 +50,6 @@ constexpr bool salts_distinct() noexcept {
 static_assert(arm_draw_detail::salts_distinct(), "two arms share a salt");
 #undef Z6M_ARM_SALTS
 
-//! --exec-start-cap random: the block's index into the levels (its own coin, independent of the other arms).
-inline uint64_t exec_start_cap_arm(uint64_t block_number, uint64_t n) noexcept {
-    return splitmix64(block_number ^ kExecStartCapSalt) % n;
-}
-//! --exec-start-cap adapt: the block's explore coin (25% until the best's neighbours are sampled, then 10%; bit 32
-//! picks the direction).
-inline uint64_t cap_adapt_coin(uint64_t block_number) noexcept { return splitmix64(block_number ^ kCapAdaptSalt); }
-//! --exec-start-cap adapt-ab: the block's arm (1 = adapt's level, 0 = the fixed cap).
-inline bool cap_adapt_ab_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kCapAdaptAbSalt) & 1) != 0;
-}
 //! --rebase-acct random: the block's arm (1 = the flat probe stores of the account path).
 inline bool rebase_acct_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kRebaseAcctSalt) & 1) != 0; }
 //! --fold-parts random: the block's arm (1 = large early folds run as parts).

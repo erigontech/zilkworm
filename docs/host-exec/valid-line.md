@@ -68,8 +68,7 @@ strict thresholds), printed so the windows stop re-deriving it. 1 = stalled,
 |---|---|
 | `prefetched` | trie positions the prefetch touched |
 | `prewarm_keys` | trie paths the speculative pass produced |
-| `cap_us` | the serial-pass release cap asked for this block (`--exec-start-cap-us`), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent when the flag is not given, and on a block that is not speculated. Under `--exec-start-cap random\|adapt\|adapt-ab`: the level drawn or learned (adapt-ab's fixed arm asks the 2000 us control) |
-| `cap_arm`, `cap_level`, `cap_bucket` | `--exec-start-cap random\|adapt\|adapt-ab` only, on speculated blocks: the arm (1 random, 2 adapt or adapt-ab's adapt arm, 0 adapt-ab's fixed arm), the level's index (0..3, i.e. 750/1000/1500/2000 us; adapt-ab's fixed arm prints 3, its 2000 us control) and the block's header-gasUsed bucket (0..7, log-spaced over 8..64 Mi gas) |
+| `cap_us` | the serial-pass release cap this block ran (2000 us with the race, kExecStartCapUs), counted from the start of the speculation stage, so read `us.spec_setup` beside it. Absent on a block that is not speculated, and when the race is off |
 | `late_sweep` | 0 or 1: the block's `--respec-late-sweep random` draw (a hash of its number, independent of the cap's). Present only under `random`, on blocks that are speculated; the sweep runs only with the race and `--respec` |
 | `sweep_in_wait` | 0 or 1: the block's `--sweep-in-wait` arm (on: 1; random: a hash of its number, own salt). Present with the flag on or random, on blocks with the re-speculation; 1: the plan's set-up and the published first captures' preparing (`VersionMap::prepare`) ran in the spec barrier's wait, so the plan's sweep only applies them (its predicted and queued sets are the ones without the flag) |
 

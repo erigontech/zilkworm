@@ -473,12 +473,8 @@ struct Outcome {
     //! Speculated transactions not yet run when the serial execution was
     //! released (0 = it waited for all of them).
     size_t spec_left{0};
-    //! The release cap asked for by --exec-start-cap-us for this block; unset when the flag is not given.
-    //! Under --exec-start-cap random|adapt|adapt-ab: the level drawn or learned instead.
+    //! The release cap this block ran, in us: kExecStartCapUs with the race, a test config's own value, else unset.
     std::optional<uint32_t> exec_cap_us;
-    //! --exec-start-cap random|adapt|adapt-ab: the arm (0 adapt-ab's fixed arm, 1 random, 2 adapt), the level's
-    //! index (0..3) and the block's gas bucket (0..7); unset under the fixed mode.
-    std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
     //! The engine's reads the block memo answered; the workers' entries in it.
     uint32_t memo_hits{0}, memo_puts{0};
     //! The block's --fold-parts arm when the flag is on or random and the early folds ran; unset otherwise.

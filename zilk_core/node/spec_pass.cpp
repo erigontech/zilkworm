@@ -854,17 +854,11 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     // pass, which goes on behind the stragglers. With the race the
     // cap alone bounds the wait: past it the serial pass takes what has published as it
     // goes and executes what no worker has begun.
-    // Cap in us from t_pre (the stage's start, setup included): --exec-start-cap random/adapt/adapt-ab, else --exec-start-cap-us, else the race's 4 ms; none: no cap.
-    const auto cap_choice = exec_cap_choice(cfg.exec_start_cap, cap_adapt, block.header.number, block.header.gas_used);
-    const auto asked_us = cap_choice.us ? cap_choice.us : cfg.exec_start_cap_us;
+    // Cap in us from t_pre (the stage's start, setup included): a test config's own value, else the race's kExecStartCapUs.
+    const auto asked_us = cfg.exec_start_cap_us;
     out.exec_cap_us = asked_us;
-    if (cap_choice.drew) {
-        out.cap_arm = cap_choice.arm;
-        out.cap_bucket = cap_choice.bucket;
-        if (cap_choice.us) out.cap_level = cap_choice.level;
-    }
     if (asked_us) release_cap_us = *asked_us;
-    else if (spec_race) release_cap_us = 4000;
+    else if (spec_race) release_cap_us = kExecStartCapUs;
     t_stage0 = t_pre;
     spec_need = spec_total;
     // --sweep-in-wait: the set-up and the published captures' preparing (RespecRun::sweep_wait)

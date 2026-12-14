@@ -265,7 +265,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--key-prefetch-threads", "0", nullptr,
      "the early flat-state readers were measured to add queue depth on the drive without saving time and removed; the speculative workers and the fold's prefetch read the same keys"},
     {"--exec-start-frac", "1", "1.0",
-     "the serial pass waits for all the speculated transactions again (--exec-start-cap-us and --spec-race release it early)"},
+     "the serial pass waits for all the speculated transactions again (--spec-race releases it early)"},
     {"--reuse-fallback-every", "0", nullptr, "a test hook, set by the tests only"},
     {"--respec-chain", "on", nullptr,
      "chain mode is the only one: a transaction that reads what a predicted conflict wrote waits for that writer's second capture"},
@@ -350,10 +350,11 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "no run ever set a claim grace: the serial pass takes a queued second capture at once, as it always did"},
     {"--payload-sax", "off", nullptr,
      "the single-pass payload parse saved nothing (the lexer is the cost) and is removed"},
-    {"--exec-start-cap-ms", "0", nullptr,
-     "the cap's unit is microseconds now: --exec-start-cap-us carries it"},
-    {"--exec-start-cap-us-choices", "", nullptr,
-     "a drawn cap lost +2.60 ms at 1000 and was flat at 1500-2000; the cap learner replaces it (--exec-start-cap adapt)"},
+    {"--exec-start-cap-ms", "0", nullptr, "the release cap is a fixed 2000 us"},
+    {"--exec-start-cap-us-choices", "", nullptr, "the release cap is a fixed 2000 us"},
+    {"--exec-start-cap", "fixed,random,adapt,adapt-ab", nullptr,
+     "the release cap is a fixed 2000 us: the cap learner is removed"},
+    {"--exec-start-cap-us", "#", nullptr, "the release cap is a fixed 2000 us"},
     {"--io-width-choices", "", nullptr,
      "the drawn io width had no verdict on node A and was worse on node B, and is removed"},
     {"--ser-trace", "*", nullptr,
@@ -801,28 +802,9 @@ void usage() {
         "                         and let the serial pass try that second capture first (its\n"
         "                         checks are the same: only the work moves). on (the default:\n"
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
-        "                         Needs --reuse-speculation shadow or on and\n"
-        "                         no --exec-start-cap-us\n"
-        "  --exec-start-cap-us <n> release the serial execution once the speculation has run <n>\n"
-        "                         us; 0 = release at once (the workers run beside the serial pass).\n"
-        "                         Counted from the start of the speculation stage (before its setup:\n"
-        "                         read us.spec_setup with it). Default 2000 with the race (none\n"
-        "                         without it)\n"
-        "  --exec-start-cap <fixed|random|adapt|adapt-ab>\n"
-        "                         fixed (default): the -us cap. random: each block draws\n"
-        "                         one of 750/1000/1500/2000 us (its own coin; none of the flags\n"
-        "                         above). adapt: the cap is learned per header gasUsed (8 log-spaced\n"
-        "                         buckets over 8..64 Mi gas; per bucket and level an EWMA of\n"
-        "                         us.prewarm + us.exec with a 200-block half-life; one block in\n"
-        "                         ten explores a neighbour of the best); both leave\n"
-        "                         cap_arm/cap_level/cap_bucket on the VALID line beside cap_us. adapt-ab:\n"
-        "                         each block draws (its own coin) between adapt's level and the fixed\n"
-        "                         2000 us control; cap_arm says which (2 adapt, 0 fixed), and only\n"
-        "                         adapt blocks feed the table. The table persists in\n"
-        "                         <--cache-persist dir>/cap-adapt.bin, saved every 100 blocks and at\n"
-        "                         stop, loaded at start (a corrupt or older-format file starts fresh).\n"
+        "                         Needs --reuse-speculation shadow or on\n"
         "  --spec-race <on|off>   with --reuse-speculation on: release the serial pass\n"
-        "                         at the cap (--exec-start-cap-us, default 2000 us)\n"
+        "                         at its cap (2000 us)\n"
         "                         and let it run beside the workers still going: it\n"
         "                         takes each capture as it is published, waits -- at\n"
         "                         most 2000 us, and a budget for the block\n"
@@ -1008,9 +990,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
     bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // test hook: the node always unwinds targeted (fold P5b)
     bool pool_fill_keep = node_defaults::kPoolFillKeep;  // test hook: the node always keeps a pool round's fills (fold P5b)
-    uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
-    bool exec_start_cap_us_given = false;
-    std::optional<CapMode> exec_start_cap;  // --exec-start-cap fixed|random|adapt|adapt-ab
     uint8_t reuse_mode = node_defaults::kReuseMode;
     bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
     bool spec_race_given = false;       // --spec-race was given
@@ -1230,18 +1209,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             note_after_reply = parse_knob(next("--note-after-reply"), true);
             if (!note_after_reply) { std::fprintf(stderr, "--note-after-reply: on, off or random\n"); return 2; }
         }
-        else if (a == "--exec-start-cap") {
-            const std::string v = next("--exec-start-cap");
-            if (v == "fixed") exec_start_cap = CapMode::kFixed;
-            else if (v == "random") exec_start_cap = CapMode::kRandom;
-            else if (v == "adapt") exec_start_cap = CapMode::kAdapt;
-            else if (v == "adapt-ab") exec_start_cap = CapMode::kAdaptAb;
-            else { std::fprintf(stderr, "--exec-start-cap: fixed, random, adapt or adapt-ab\n"); return 2; }
-        }
-        else if (a == "--exec-start-cap-us") {
-            if (!num("--exec-start-cap-us", exec_start_cap_us, 0, kAnyValue)) return 2;
-            exec_start_cap_us_given = true;
-        }
         else if (a == "--spec-race") {
             spec_race_given = true;
             const std::string v = next("--spec-race");
@@ -1453,15 +1420,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             return 2;
         }
     }
-    if (exec_start_cap && (*exec_start_cap == CapMode::kRandom || *exec_start_cap == CapMode::kAdapt) &&
-        exec_start_cap_us_given) {
-        std::fprintf(stderr, "--exec-start-cap random/adapt draws the cap itself: drop --exec-start-cap-us\n");
-        return 2;
-    }
-    if (exec_start_cap && *exec_start_cap == CapMode::kAdaptAb && exec_start_cap_us_given) {
-        std::fprintf(stderr, "--exec-start-cap adapt-ab keeps the fixed 2000 us control: drop --exec-start-cap-us\n");
-        return 2;
-    }
     if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
         if (cache_persist.empty()) cache_persist = warm_record + "/nodes";
         if (flat_cache_persist.empty()) flat_cache_persist = warm_record + "/flat";
@@ -1479,14 +1437,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0;
     if (respec_given && respec && reuse_mode == 0) {
         warn("--respec has no effect without --reuse-speculation shadow or on");
-    } else if (respec_active) {
-        if (spec_race && (respec_given || spec_race_given)) {
-            warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
-                 "published (the runs it starts for the rest are wasted, never wrong)");
-        } else if ((exec_start_cap_us_given || (exec_start_cap && *exec_start_cap != CapMode::kFixed)) && !spec_race) {
-            warn("--respec runs only the blocks whose speculative workers have all run when the serial pass starts "
-                 "(--exec-start-cap-us releases it early)");
-        }
+    } else if (respec_active && spec_race && (respec_given || spec_race_given)) {
+        warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
+             "published (the runs it starts for the rest are wasted, never wrong)");
     }
     // The helper pool: the speculative workers and the other threads that serve the pass.
     if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
@@ -1668,22 +1621,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.flat_cache_bytes = flat_cache_mb << 20;
     pc.pool_fill_keep = pool_fill_keep;
     pc.cache_targeted_unwind = cache_targeted_unwind;
-    if (exec_start_cap) pc.exec_start_cap = *exec_start_cap;
-    if (pc.exec_start_cap == CapMode::kAdapt || pc.exec_start_cap == CapMode::kAdaptAb) {
-        // The learner's table sits beside the --cache-persist files; without that dir it lives in the process only.
-        if (!cache_persist.empty()) {
-            pc.exec_cap_table = (std::filesystem::path{cache_persist} / "cap-adapt.bin").string();
-        } else {
-            warn("--exec-start-cap adapt/adapt-ab: no --cache-persist dir, the learner's table is not saved");
-        }
-    }
-    if (pc.exec_start_cap == CapMode::kRandom || pc.exec_start_cap == CapMode::kAdapt) {
-        // random/adapt draw the cap themselves; no fixed cap (the race's default included)
-    } else if (exec_start_cap_us_given) {
-        pc.exec_start_cap_us = exec_start_cap_us;
-    } else if (spec_race) {
-        pc.exec_start_cap_us = node_defaults::kExecStartCapUs;  // the race's cap
-    }
+    if (spec_race) pc.exec_start_cap_us = kExecStartCapUs;  // the race's cap
     pc.reuse_mode = reuse_mode;
     pc.spec_race = spec_race;
     pc.spec_race_wait_us = spec_race_wait_us;
@@ -1746,7 +1684,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("code_readahead", pc.code_readahead);
         pr("early_storage_fold", pc.early_storage_fold);
         pr("emit_witness", pc.emit_witness);
-        pr("exec_start_cap", static_cast<uint8_t>(pc.exec_start_cap));  // 0 fixed, 1 random, 2 adapt, 3 adapt-ab
         pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
         pr("fed_defer", pc.fed_defer);
         pr("fixed_off_path", pc.fixed_off_path);
@@ -1948,15 +1885,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     pc.verify_account_trie = verify_account_trie;
     std::optional<BlockPipeline> pipe{std::in_place, **db, pc};
-    if (!pc.exec_cap_table.empty()) {
-        std::string why;
-        if (pipe->load_cap_adapt(pc.exec_cap_table, why)) {
-            std::printf("cap-adapt: table loaded from %s\n", pc.exec_cap_table.c_str());
-        } else if (!why.empty()) {
-            std::printf("cap-adapt: starting fresh (%s)\n", why.c_str());
-        }
-        std::fflush(stdout);
-    }
     pipe->refresh_head();
     const auto head = pipe->head();
     if (head.number == 0) {
@@ -2543,16 +2471,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                         flat_cache_persist.c_str());
         } else {
             std::printf("flat-cache: nothing dumped (%s)\n", r.why.c_str());
-        }
-        std::fflush(stdout);
-    }
-    // The cap learner's table, after the engine stopped serving: the next start picks up where this one stopped.
-    if (!pc.exec_cap_table.empty()) {
-        std::string why;
-        if (pipe->save_cap_adapt(pc.exec_cap_table, why)) {
-            std::printf("cap-adapt: table saved to %s\n", pc.exec_cap_table.c_str());
-        } else {
-            std::printf("cap-adapt: table not saved (%s)\n", why.c_str());
         }
         std::fflush(stdout);
     }
