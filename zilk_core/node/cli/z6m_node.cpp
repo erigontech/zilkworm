@@ -452,6 +452,12 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--spec-race-serial", "on,off,random", nullptr,
      "where the pass would wait with no limit for a capture a worker is making, it always runs the transaction "
      "itself beside the worker (on); the first to finish wins"},
+    {"--spec-race-wait-us", "2000,0", nullptr,
+     "the serial pass's wait for one capture a worker is making is the record's 2000 us, and 6000 us in all "
+     "for a block"},
+    {"--spec-race-reexec-max-gas", "500000", nullptr,
+     "from the record's 500000 gas up a transaction nobody has begun is waited for, and a capture being made "
+     "with no limit but the safety cap"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -857,22 +863,6 @@ void usage() {
         "                         on the captures that have published; the runs it\n"
         "                         starts for the rest are wasted, never wrong\n"
         "                         (default on)\n"
-        "  --spec-race-wait-us <n>\n"
-        "                         the most the serial pass waits for one capture that\n"
-        "                         a worker is still making (default 2000), and thrice\n"
-        "                         that in all for a block, then it executes the\n"
-        "                         transaction itself\n"
-        "  --spec-race-reexec-max-gas <gas>\n"
-        "                         with --spec-race on: from this gas limit up, a\n"
-        "                         transaction nobody has begun is waited for too, and\n"
-        "                         a capture a worker is making is waited for with no\n"
-        "                         limit but a safety cap (200 ms, which a bug alone\n"
-        "                         can reach), none of it charged to the block's\n"
-        "                         budget: the pass's re-execution of what a worker is\n"
-        "                         running or about to run is what made the race cost\n"
-        "                         more than it saved. Lighter transactions nobody has\n"
-        "                         begun are still executed at once (default 500000;\n"
-        "                         0 = the bounded waits above)\n"
         "  --pass-ahead <on|off|random>\n"
         "                         with --spec-race-serial and the re-speculation: while\n"
         "                         the pass races a transaction, one thread runs the ones\n"
@@ -1079,9 +1069,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint8_t reuse_mode = node_defaults::kReuseMode;
     bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
     bool spec_race_given = false;       // --spec-race was given
-    unsigned spec_race_wait_us = 2000;  // --spec-race-wait-us: its wait for one capture that is being made
-    uint64_t spec_race_reexec_max_gas = node_defaults::kSpecRaceReexecMaxGas;  // --spec-race-reexec-max-gas: queued from this gas limit up are waited for
-    bool spec_race_reexec_max_gas_given = false;
+    constexpr unsigned spec_race_wait_us = 2000;  // the race's wait for one capture, and thrice that for a block
+    constexpr uint64_t spec_race_reexec_max_gas = node_defaults::kSpecRaceReexecMaxGas;  // queued from this gas limit up are waited for
     bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
     bool payload_scan_random = false;   // --payload-scan random: each newPayload request draws scan or parse
     bool payload_scan = node_defaults::kPayloadScan;  // --payload-scan: strict newPayload scan streaming txs to the front pass
@@ -1372,7 +1361,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "off") spec_race = false;
             else { std::fprintf(stderr, "--spec-race: on or off\n"); return 2; }
         }
-        else if (a == "--spec-race-wait-us") { if (!num("--spec-race-wait-us", spec_race_wait_us, 0, 1000000)) return 2; }
         else if (a == "--front-overlap") {
             const std::string v = next("--front-overlap");
             if (v == "on") front_overlap = true;
@@ -1385,10 +1373,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!k) { std::fprintf(stderr, "--payload-scan: on, off or random\n"); return 2; }
             payload_scan = *k != Knob::Off;
             payload_scan_random = *k == Knob::Random;
-        }
-        else if (a == "--spec-race-reexec-max-gas") {
-            if (!num("--spec-race-reexec-max-gas", spec_race_reexec_max_gas, 0, kAnyValue)) return 2;
-            spec_race_reexec_max_gas_given = true;
         }
         else if (a == "--engine-cpu") {
             unsigned n = 0;
@@ -1580,9 +1564,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                          reuse_mode == 0 ? "off" : "shadow");
             return 2;
         }
-    }
-    if (spec_race_reexec_max_gas_given && !spec_race) {
-        warn("--spec-race-reexec-max-gas has no effect without --spec-race on, whose waits it shapes");
     }
     if (exec_start_cap && (*exec_start_cap == CapMode::kRandom || *exec_start_cap == CapMode::kAdapt) &&
         exec_start_cap_us_given) {
