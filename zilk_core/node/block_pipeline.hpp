@@ -107,7 +107,7 @@ class BlockPipeline {
         uint32_t pass_ahead_hold_us{0};
         //! --nocap-ahead: the serial pass sleeps this long after it starts a walk (so the walk is seen to finish).
         uint32_t nocap_ahead_hold_us{0};
-        //! --nocap-ahead: the fault waits until the walks have run this many frames, then throws (0: no wait).
+        //! nocap-ahead: the fault waits until the walks have run this many frames, then throws (0: no wait).
         uint32_t nocap_ahead_fault_jobs{0};
         //! Treat every Nth block whose execution applied captures (or used the node cache)
         //! as failed after the fold, so the re-run path is exercised on real blocks. 0 = never.
@@ -856,7 +856,7 @@ class BlockPipeline {
     std::atomic<bool> nocap_ahead_fault_for_test{false};
     //! Test only: frames the --nocap-ahead workers have run since construction (0: flag off).
     uint64_t nocap_ahead_jobs_for_test() const noexcept { return nocap_ahead_ ? nocap_ahead_->jobs_total() : 0; }
-    //! Test only: blocks until the --nocap-ahead workers have run `jobs` frames in all (0: no walk).
+    //! Test only: blocks until the nocap-ahead workers have run `jobs` frames in all (0: no walk).
     void wait_nocap_jobs_for_test(uint64_t jobs) const noexcept;
 
   private:
