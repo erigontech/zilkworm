@@ -76,6 +76,8 @@ Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
 //! comma, then `"ser_block":N,"ser_loop":N,...` and nothing else; the caller closes the object. A function of its own
 //! so that a test can parse what it makes.
 std::string serial_parts_json(const BlockPipeline::Outcome& out);
+//! ",\"wset\":{...}" (the written-set shadow, SerialStats::Wset); "" when the checks asked no key.
+std::string wset_json(const BlockPipeline::Outcome& out);
 //! Plan 4's clocks as "us"."parts" members (`,"xt_pre_us":N,...`), between "rwo_ws_unlink" and "commit".
 std::string p4_parts_json(const BlockPipeline::Outcome& out);
 //! `,"coldmiss_static":{...}`.

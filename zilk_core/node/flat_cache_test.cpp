@@ -4125,6 +4125,14 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     CHECK(p["ser_nocap_n"].get<uint64_t>() + j["reuse"]["ready"].get<uint64_t>() == txs.size());
     CHECK(p["ser_reexec_n"] == j["reuse"]["conflict"]);
     if (j["reuse"]["ready"].get<uint64_t>() > 0) CHECK(p["ser_acc_keys"].get<uint64_t>() > 0);
+    // Written-set shadow: a key no earlier tx wrote reads as the parent had it, so its compare never fails.
+    if (j["reuse"]["ready"].get<uint64_t>() > 0) {
+        REQUIRE(j.contains("wset"));
+        const auto& w = j["wset"];
+        CHECK(w["keys"].get<uint64_t>() >= w["elig"].get<uint64_t>());
+        CHECK(w["elig"].get<uint64_t>() == w["skip_ok"].get<uint64_t>() + w["disagree"].get<uint64_t>());
+        CHECK(w["disagree"].get<uint64_t>() == 0);
+    }
     CHECK(p["ser_loop"].get<uint64_t>() <= p["ser_block"].get<uint64_t>());
     // The serial pass is inside "exec" of its own run. After a fallback the figures are the first run's and "exec" is the
     // re-run's (no speculation, warm caches: it can be the shorter), so the two are not comparable then.

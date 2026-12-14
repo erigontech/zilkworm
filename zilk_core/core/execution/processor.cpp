@@ -43,6 +43,77 @@ namespace {
     // used evicted; only code that hashes to its code hash is stored.
     evmone::SharedCodeCache g_code_cache{size_t{256} << 20};
     std::atomic<bool> g_code_cache_on{false};
+
+    using WsClock = std::chrono::steady_clock;
+    uint64_t ns_since(WsClock::time_point t0) noexcept {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(WsClock::now() - t0).count());
+    }
+    //! One steady_clock read, ns (measured once).
+    uint64_t clock_read_ns() noexcept {
+        static const uint64_t ns = [] {
+            const auto t0 = WsClock::now();
+            for (int i = 0; i < 256; ++i) (void)WsClock::now();
+            return ns_since(t0) / 256;
+        }();
+        return ns;
+    }
+    //! The written-set shadow's clock over one check: charges the eligible keys' stretches (SerialStats::Wset).
+    class WsetClock {
+      public:
+        WsetClock(SerialStats::Wset* w, bool round) noexcept : w_{w}, round_{round} {}
+        ~WsetClock() {
+            if (w_ == nullptr) return;
+            stop();
+            w_->own_ns += edges_ * clock_read_ns();
+            w_->edges += edges_;
+        }
+        WsetClock(const WsetClock&) = delete;
+        WsetClock& operator=(const WsetClock&) = delete;
+        void loop(bool code) noexcept {
+            stop();
+            code_ = code;
+        }
+        //! The next key is asked; `e`: the rule would skip it.
+        void at(bool e) noexcept {
+            if (w_ == nullptr) return;
+            ++w_->keys;
+            if (e) ++w_->elig;
+            if (e == in_) return;
+            const auto now = WsClock::now();
+            ++edges_;
+            if (in_) charge(now);
+            in_ = e;
+            t_ = now;
+        }
+        void held(bool e) noexcept {
+            if (w_ != nullptr && e) ++w_->skip_ok;
+        }
+        void failed(bool e) noexcept {
+            if (w_ == nullptr || !e) return;
+            ++w_->disagree;
+            if (round_) ++w_->disagree_r;
+        }
+
+      private:
+        void stop() noexcept {
+            if (w_ == nullptr || !in_) return;
+            ++edges_;
+            charge(WsClock::now());
+            in_ = false;
+        }
+        void charge(WsClock::time_point now) noexcept {
+            const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - t_).count());
+            w_->elig_ns += ns;
+            if (round_) w_->r_ns += ns;
+            if (code_) w_->code_ns += ns;
+        }
+        SerialStats::Wset* w_;
+        bool round_;
+        bool code_{false};
+        bool in_{false};
+        uint64_t edges_{0};
+        WsClock::time_point t_{};
+    };
 }  // namespace
 
 void set_shared_code_cache(bool on) noexcept { g_code_cache_on.store(on); }
@@ -302,23 +373,58 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
     // no table, no per-field reads to gate the comparison on.
     const AccountCheck check{cap, txn, reuse_ != nullptr && reuse_->per_field};
     SerialLoops loops{lap, charge_as};  // charges the loop a return leaves, too
+    // Written-set shadow: which keys the rule would skip, found before the loops (own_ns); serial pass only.
+    SerialStats::Wset* ws = reuse_ != nullptr && lap != nullptr && wset_ok_ ? &reuse_->ser.wset : nullptr;
+    if (ws != nullptr) {
+        const auto t0 = WsClock::now();
+        try {
+            wset_elig_.clear();
+            wset_elig_.reserve(cap.accounts.size() + cap.slots.size() + cap.codes.size());
+            for (const auto& r : cap.accounts) wset_elig_.push_back(!written_.account(r.addr));
+            for (const auto& s : cap.slots) wset_elig_.push_back(!written_.slot(s.addr, s.key));
+            for (const auto& a : cap.codes) wset_elig_.push_back(!written_.account(a));
+        } catch (...) {
+            ws = nullptr;
+        }
+        if (ws != nullptr) ws->own_ns += ns_since(t0) + 2 * clock_read_ns();
+    }
+    size_t wk = 0;
+    auto elig = [&]() noexcept { return ws != nullptr && wset_elig_[wk++] != 0; };
+    WsetClock wclock{ws, wset_round_};  // after `loops`: closes before the lap's mark
     loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {
         loops.key();
+        const bool e = elig();
+        wclock.at(e);
         const auto& probe = direct_.peek_account(r.addr);
         const std::optional<evmone::state::StateView::Account> now =
             probe.exists ? std::optional{probe.view} : std::nullopt;
-        if (const char* field = check.mismatch(r, now)) return fail('A', r.addr, field);
+        if (const char* field = check.mismatch(r, now)) {
+            wclock.failed(e);
+            return fail('A', r.addr, field);
+        }
+        wclock.held(e);
     }
+    wclock.loop(false);
     loops.enter(SerialStats::kSlot, BackendReads::kSlot);
     for (const auto& s : cap.slots) {
         loops.key();
-        if (direct_.peek_storage(s.addr, s.key) != s.value) return fail('S', s.addr, "slot");
+        const bool e = elig();
+        wclock.at(e);
+        if (direct_.peek_storage(s.addr, s.key) != s.value) {
+            wclock.failed(e);
+            return fail('S', s.addr, "slot");
+        }
+        wclock.held(e);
     }
+    wclock.loop(true);
     loops.enter(SerialStats::kCode, BackendReads::kCode);
     for (const auto& a : cap.codes) {
         loops.key();
+        const bool e = elig();
+        wclock.at(e);
         (void)direct_.peek_code(a);
+        wclock.held(e);  // no compare: a code read cannot disagree
     }
     return true;
 }
@@ -450,12 +556,22 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
     direct_.apply_state_diff(diff);
 #ifdef HOST_EXEC
     if (applied_ != nullptr) applied_->on_applied(access_index_, diff, applied_from_capture_);
+    if (reuse_ != nullptr && wset_ok_) {
+        const auto t0 = WsClock::now();
+        try {
+            written_.note(diff);
+        } catch (...) {
+            wset_ok_ = false;
+        }
+        reuse_->ser.wset.own_ns += ns_since(t0) + 2 * clock_read_ns();
+    }
 #endif
 }
 
 #ifdef HOST_EXEC
 bool ExecutionProcessor::use_capture(TxCapture& cap, const Transaction& txn, Receipt& receipt, size_t tx_index,
                                      SerialLap& lap, std::string* why, SerialStats::Id charge_as, const char* what) {
+    wset_round_ = what != nullptr;
     if (!capture_holds(cap, txn, why, &lap, charge_as)) {
         // The check's probes are dropped: nothing they loaded was materialized
         // or recorded, and the real execution that follows records its own.
@@ -548,6 +664,8 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     // with the meter off, `ser` is null and every call below is a test of it.
     SerialStats* const ser = reuse_ != nullptr ? &reuse_->ser : nullptr;
     const SerialFrame block_frame{ser, SerialStats::kBlock};
+    written_.clear();
+    wset_ok_ = ser != nullptr;
 #endif
     rule_set_.initialize(block_, direct_);
 
@@ -565,6 +683,15 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
         apply_state_diff(diff);
     }
 
+#ifdef HOST_EXEC
+    if (wset_ok_) {
+        try {
+            for (const auto& a : direct_.touched()) written_.note_account(a);  // what the clean-up below may delete
+        } catch (...) {
+            wset_ok_ = false;
+        }
+    }
+#endif
     if (rev >= EVMC_SPURIOUS_DRAGON) {
         direct_.destruct_dead_among(direct_.touched());
     }

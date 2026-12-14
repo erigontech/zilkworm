@@ -813,6 +813,12 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
     at_most("account keys", s.keys[BackendReads::kAccount], accounts);
     at_most("slot keys", s.keys[BackendReads::kSlot], slots);
     at_most("code keys", s.keys[BackendReads::kCode], codes);
+    // The written-set shadow sees every key the loops ask for; an eligible key held or disagreed.
+    const SerialStats::Wset& w = s.wset;
+    expect("wset keys", w.keys, uint64_t{s.keys[BackendReads::kAccount]} + s.keys[BackendReads::kSlot] + s.keys[BackendReads::kCode]);
+    expect("wset eligible", w.elig, uint64_t{w.skip_ok} + w.disagree);
+    at_most("wset round disagreements", w.disagree_r, w.disagree);
+    if (!pass.tamper) expect("wset first-capture disagreements", w.disagree - w.disagree_r, 0);
     if (st.conflict == 0 && !r2) {
         expect("account keys, no check failed", s.keys[BackendReads::kAccount], accounts);
         expect("slot keys, no check failed", s.keys[BackendReads::kSlot], slots);
@@ -2351,6 +2357,53 @@ TEST_CASE("Reuse: a check that fails in its slot loop charges the loops it went 
     CHECK(s[SerialStats::kSlot].first[BackendReads::kSlot] == s[SerialStats::kSlot].first_total());  // the slot loop read slots
     CHECK(s[SerialStats::kSlot].first[BackendReads::kSlot] >= 1);  // slot 1, first asked for by tx0's check
     CHECK(s[SerialStats::kCode].first[BackendReads::kCode] == 1);  // the counter's code, replayed by tx0's check
+    // Written-set shadow: tx1's failing slot was written by tx0, so the rule would not have skipped it.
+    CHECK(s.wset.disagree == 0);
+    CHECK(s.wset.elig == s.wset.skip_ok);
+    CHECK(s.wset.elig < s.wset.keys);
+}
+
+TEST_CASE("Reuse: the written-set shadow counts an unwritten key whose compare fails", "[execution][reuse][directed][meter]") {
+    const Scenario sc = slot_conflict_case();
+    // tx0's capture claims slot 1 was 7: nothing wrote it, so the rule would skip a compare that fails.
+    const Verdict v = check(sc, Pass{.tamper = [](Captures& caps) {
+                                         for (auto& r : caps[0]->slots)
+                                             if (r.key == word(1)) r.value = word(7);
+                                     },
+                                     .keep_captures = true});
+    REQUIRE_FALSE(v.skipped);
+    CHECK(v.stats.conflict == 2);
+    CHECK(v.ser.wset.disagree == 1);
+    CHECK(v.ser.wset.disagree_r == 0);
+    CHECK(v.ser.wset.elig == v.ser.wset.skip_ok + 1);
+}
+
+TEST_CASE("WrittenSet: accounts, slots and wiped storage", "[execution][reuse]") {
+    silkworm::WrittenSet ws;
+    const address a = addr_of(1), b = addr_of(2), c = addr_of(3);
+    CHECK_FALSE(ws.account(a));
+    evmone::state::StateDiff d;
+    d.modified_accounts.push_back({.addr = a, .modified_storage = {{word(1), word(2)}}});
+    d.deleted_accounts.push_back(b);
+    ws.note(d);
+    CHECK(ws.account(a));
+    CHECK(ws.slot(a, word(1)));
+    CHECK_FALSE(ws.slot(a, word(2)));
+    CHECK(ws.account(b));
+    CHECK(ws.slot(b, word(9)));  // deleted: every slot is gone
+    CHECK_FALSE(ws.account(c));
+    auto many = [](uint32_t i) {
+        address x{};
+        std::memcpy(x.bytes + 8, &i, sizeof i);
+        return x;
+    };
+    for (uint32_t i = 0; i < 10'000; ++i) ws.note_account(many(i));  // grows
+    CHECK(ws.account(many(9'999)));
+    CHECK_FALSE(ws.account(many(10'000)));
+    CHECK(ws.slot(a, word(1)));
+    ws.clear();
+    CHECK_FALSE(ws.account(a));
+    CHECK_FALSE(ws.slot(b, word(9)));
 }
 
 // ---- directed case: a refused check's probes leave nothing behind -------------

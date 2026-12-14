@@ -18,6 +18,7 @@
 #include <optional>
 #include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
+#include <zilk_core/core/execution/written_set.hpp>
 #endif
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -208,6 +209,10 @@ class ExecutionProcessor {
     AppliedObserver* applied_{nullptr};
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
     bool applied_from_capture_{false};  //!< the diff being applied is a capture's, not an execution's (AppliedObserver)
+    WrittenSet written_;              //!< the serial pass's writes so far (SerialStats::Wset)
+    std::vector<uint8_t> wset_elig_;  //!< per key of the check in hand: eligible
+    bool wset_round_{false};          //!< the check in hand is not a first capture's
+    bool wset_ok_{false};             //!< written_ holds every write of the block so far
     bool time_evm_{false};      //!< the next execute_transaction times transition() into evm_ns_
     uint64_t evm_ns_{0};
     DeferredJobs* deferred_{nullptr};

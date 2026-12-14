@@ -299,6 +299,12 @@ struct alignas(64) SerialStats {
     //! Keys the checks asked the state for, by kind: the loops' iterations, a failing check's up to the observation that
     //! failed. A key the state already held cost no backend read (`first` counts those that did).
     uint32_t keys[BackendReads::kKinds]{};
+    //! Written-set shadow (replan-1214 4.1 step 0): a key is eligible iff no applied tx < i (nor a block-start system
+    //! call) wrote it. disagree = eligible yet its compare failed; *_r = second/third/pass-ahead checks; code = no compare.
+    struct Wset {
+        uint32_t keys{0}, elig{0}, skip_ok{0}, disagree{0}, disagree_r{0}, edges{0};
+        uint64_t elig_ns{0}, r_ns{0}, code_ns{0}, own_ns{0};
+    } wset;
     //! The backend's counters, if the owner of the state can give them: sampled at the edge of every lap.
     BackendReads (*probe)(const void* ctx) noexcept = nullptr;
     const void* probe_ctx{nullptr};
