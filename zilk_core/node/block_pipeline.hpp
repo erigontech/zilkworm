@@ -67,6 +67,9 @@ struct BlockPlan {
     bool on_overlay() const noexcept { return commit != Commit::per_block; }
 };
 
+//! The race's release cap in us from the speculation stage's start (Config::exec_start_cap_us overrides it).
+inline constexpr uint32_t kExecStartCapUs = 2000;
+
 //! How the speculative pass gives out a block's transactions (spec_chains.hpp): sender chains, claimed by its
 //! workers as they free up.
 class BlockPipeline {

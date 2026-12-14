@@ -180,9 +180,6 @@ inline uint64_t scout_auto_step(uint64_t packed, uint64_t fault_ns, uint64_t fau
     return s.pack();
 }
 
-//! The race's release cap in us from the speculation stage's start (Config::exec_start_cap_us overrides it).
-inline constexpr uint32_t kExecStartCapUs = 2000;
-
 //! One block's speculative pass, owned by the block (BlockHeld's last member, so its destructor joins the
 //! pass's threads before any other BlockHeld member goes). The members are the locals execute() used to
 //! hold for the pass (step 16b); execute() binds nothing to them, it calls the methods and reads the
