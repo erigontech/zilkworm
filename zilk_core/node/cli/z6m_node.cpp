@@ -462,6 +462,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
     // stay as test hooks, so the booleans accept every spelling the old rigs and arm files used.
     {"--respec-threads", "#", nullptr,
      "the re-speculation's threads are the record's 8, kept for life, each with a reader slot"},
+    {"--respec-wait-us", "#", nullptr,
+     "the serial pass waits the record's 1000 us for a capture a thread is making, and 6000 us in all "
+     "for a block"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -782,10 +785,6 @@ void usage() {
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
         "                         Needs --reuse-speculation shadow or on and\n"
         "                         no --exec-start-cap-us\n"
-        "  --respec-wait-us <n>   the serial pass waits for a second capture that a thread is\n"
-        "                         making at most <n> us (default 1000), and 6 times that in all\n"
-        "                         for a block, then executes the transaction itself; one that no\n"
-        "                         thread has started is not waited for\n"
         "  --respec-late-sweep <on|off|random>\n"
         "                         with the race, keep the plan's sweep going after the cap\n"
         "                         (default on): a first capture that publishes late is predicted\n"
@@ -1020,7 +1019,7 @@ int main(int argc, char** argv) {
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     constexpr unsigned respec_threads = node_defaults::kRespecThreads;  // the record's 8, kept for life
-    unsigned respec_wait_us = node_defaults::kRespecWaitUs;
+    constexpr unsigned respec_wait_us = node_defaults::kRespecWaitUs;  // the record's 1000 us for one capture, 6000 us for a block
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
@@ -1278,7 +1277,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else { std::fprintf(stderr, "--respec: on or off\n"); return 2; }
             respec_given = true;
         }
-        else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
         else if (a == "--respec-late-sweep") {
             const std::string v = next("--respec-late-sweep");
             const auto k = parse_knob(v, true);
@@ -1602,10 +1600,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         return 2;
     }
     if (!respec &&
-        (respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
+        (respec_rounds_given ||
          respec_late_sweep_given || map3_async_given ||
          fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
-        warn("--respec-wait-us, --respec-rounds, "
+        warn("--respec-rounds, "
              "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
              "and --sweep-in-wait "
              "have no effect without --respec on");
