@@ -275,10 +275,9 @@ class BlockPipeline {
         //! the serial pass's thread; the map the second round reads is still superseded on the fed thread. Needs 3
         //! rounds and the re-speculation's pool.
         bool fed_defer{false};  // test hook: the node always defers it (fold P8a)
-        //! --fixed-off-path: the commit runs on one parked worker (no thread per block), and the recorders are
-        //! swapped for fresh ones with the old freed by the reaper. Random: per block, VALID line fixed_off.
-        bool fixed_off_path{false};
-        bool fixed_off_path_random{false};
+        //! The commit runs on one parked worker (no thread per block), and the recorders are swapped for fresh ones
+        //! with the old freed by the reaper.
+        bool fixed_off_path{false};  // test hook: the node always commits this way (fold P8a)
         //! Admit a second capture on the gas the first capture used, not the gas declared (respec.hpp kMaxJobGas).
         bool respec_job_gas_used{false};  // test hook: the node always limits by the declared gas (fold P8a)
         //! How many rounds the re-speculation runs (respec.hpp). 2 (the default): the predicted conflicts are run once

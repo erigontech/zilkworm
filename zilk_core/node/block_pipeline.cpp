@@ -1690,8 +1690,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         const auto t_rd = clock::now();
 
-        const bool fixed_off = cfg_.fixed_off_path_random ? fixed_off_arm(block.header.number) : cfg_.fixed_off_path;
-        if (cfg_.fixed_off_path_random) out.fixed_off_arm = fixed_off;
+        const bool fixed_off = cfg_.fixed_off_path;
         if (!fixed_off) probe::hit(probe::kFixedPathOff);
         if (fixed_off) {
             // The previous block's commit was joined above: nothing reads the old contents any more.

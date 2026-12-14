@@ -1180,8 +1180,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                   ",\"pa_failed\":" + std::to_string(job.out.pa->failed) +
                                                   ",\"pa_us\":" + std::to_string(job.out.pa->busy_us)
                                             : std::string{}) +
-                                (job.out.fixed_off_arm ? ",\"fixed_off\":" + std::to_string(*job.out.fixed_off_arm ? 1 : 0)
-                                                   : std::string{}) +
                                 (job.out.fold_parts_arm ? ",\"fold_parts\":" + std::to_string(*job.out.fold_parts_arm ? 1 : 0) +
                                                               ",\"fold_parts_n\":" + std::to_string(job.out.us.fold_parts_n) +
                                                               ",\"fold_parts_engine\":" + std::to_string(job.out.us.fold_parts_engine)

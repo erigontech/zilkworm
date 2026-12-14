@@ -475,6 +475,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the third round's map is filled by a job of the re-speculation's pool (on)"},
     {"--fed-defer", "on,off,random", nullptr,
      "the fed hook's twice-updated supersede always runs on the third round's reader (on)"},
+    {"--fixed-off-path", "on,off,random", nullptr,
+     "the commit runs on one parked worker and the recorders are freed after the reply (on)"},
     {"--respec-job-gas", "limit,used,random", nullptr,
      "what must be under 3 M gas for a re-run is the gas the transaction declares (limit); the used "
      "spelling was a near-miss, never re-run"},
@@ -798,10 +800,6 @@ void usage() {
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
         "                         Needs --reuse-speculation shadow or on and\n"
         "                         no --exec-start-cap-us\n"
-        "  --fixed-off-path <on|off|random>\n"
-        "                         commit on one parked worker thread (no thread per block) and free\n"
-        "                         the witness/BAL recorders after the reply (default on). random:\n"
-        "                         each block draws on/off; its VALID line has fixed_off 0/1\n"
         "  --exec-start-cap-us <n> release the serial execution once the speculation has run <n>\n"
         "                         us; 0 = release at once (the workers run beside the serial pass).\n"
         "                         Counted from the start of the speculation stage (before its setup:\n"
@@ -987,7 +985,6 @@ int main(int argc, char** argv) {
     constexpr unsigned respec_threads = node_defaults::kRespecThreads;  // the record's 8, kept for life
     constexpr unsigned respec_wait_us = node_defaults::kRespecWaitUs;  // the record's 1000 us for one capture, 6000 us for a block
     bool read_memo = node_defaults::kReadMemo;  // test hook: the node always reads the worker answers first (fold P5b)
-    std::optional<Knob> fixed_off_path;  // --fixed-off-path
     bool spec_race_serial = node_defaults::kSpecRaceSerial;  // test hook: the node always races a serial capture (fold P7a)
     std::optional<Knob> pass_ahead;        // --pass-ahead
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
@@ -1228,10 +1225,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "on") respec = true;
             else { std::fprintf(stderr, "--respec: on or off\n"); return 2; }
             respec_given = true;
-        }
-        else if (a == "--fixed-off-path") {
-            fixed_off_path = parse_knob(next("--fixed-off-path"), true);
-            if (!fixed_off_path) { std::fprintf(stderr, "--fixed-off-path: on, off or random\n"); return 2; }
         }
         else if (a == "--pass-ahead") {
             pass_ahead = parse_knob(next("--pass-ahead"), true);
@@ -1675,8 +1668,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.rebase_acct_random = rebase_acct == Knob::Random;
     pc.map3_async = node_defaults::kMap3Async;
     pc.fed_defer = node_defaults::kFedDefer;
-    pc.fixed_off_path = knob_or(fixed_off_path, node_defaults::kFixedOffPath) == Knob::On;
-    pc.fixed_off_path_random = fixed_off_path == Knob::Random;
+    pc.fixed_off_path = node_defaults::kFixedOffPath;
     pc.spec_race_serial = spec_race_serial;
     pc.pass_ahead = knob_or(pass_ahead, node_defaults::kPassAhead) == Knob::On;
     pc.pass_ahead_random = pass_ahead == Knob::Random;
@@ -1766,7 +1758,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("exec_start_cap", static_cast<uint8_t>(pc.exec_start_cap));  // 0 fixed, 1 random, 2 adapt, 3 adapt-ab
         pr("exec_start_cap_us", pc.exec_start_cap_us ? 1 + uint64_t{*pc.exec_start_cap_us} : 0);  // 0 = unset
         pr("fed_defer", pc.fed_defer);
-        pr("fixed_off_path", pc.fixed_off_path + 2 * pc.fixed_off_path_random);
+        pr("fixed_off_path", pc.fixed_off_path);
         pr("flat_cache_bytes", pc.flat_cache_bytes);
         pr("fold_parts", pc.fold_parts + 2 * pc.fold_parts_random);
         pr("fold_warm", pc.fold_warm);
