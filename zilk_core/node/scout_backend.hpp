@@ -50,7 +50,7 @@ class ScoutBackend final : public ::zilkworm::HostBackend {
     uint64_t take_hits() noexcept { return std::exchange(hits_, 0); }
     //! Flat misses of this chain read for real under --scout-miss-budget.
     uint64_t take_budget_reads() noexcept { return std::exchange(budget_reads_, 0); }
-    //! Placeholder keys this chain has queued (monotone; hits do not take them back): --log-detail's per-run scout keys.
+    //! Placeholder keys this chain has queued (monotone; hits do not take them back): the per-run scout keys.
     uint64_t queued_total() const noexcept { return queued_total_; }
     //! A new chain: forget its keys and notes, and give it the whole budget.
     void begin_chain() noexcept {

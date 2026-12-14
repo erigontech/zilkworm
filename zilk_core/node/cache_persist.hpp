@@ -392,8 +392,7 @@ inline Report dump(const prefetch::SharedNodeCache& cache, const std::filesystem
 
 //! Loads <dir>/shared-nodes-<head_number>.dat into `cache` if tagged with exactly this head. Entries go in through restore(), so
 //! the byte budget and eviction hold. Anything else (no file, another head, bad checksum, a damaged record part-way) leaves the cache
-//! as a cold start left it (empty, tagged with this head) and says why; other heads' dumps are deleted unless `keep_others`
-//! (--warm-refill reads their positions, then deletes them). Startup only.
+//! as a cold start left it (empty, tagged with this head) and says why; other heads' dumps are deleted unless `keep_others`. Startup only.
 inline Report load(prefetch::SharedNodeCache& cache, const std::filesystem::path& dir,
                    uint64_t head_number, const evmc::bytes32& head_hash,
                    const evmc::bytes32& state_root, bool keep_others = false) {

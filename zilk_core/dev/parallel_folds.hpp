@@ -155,9 +155,9 @@ struct ParallelFolds {
     //! --parallel-account-fold, for this check: also fold the account trie on the workers (run_account_fold). The
     //! workers are the ones above: `threads` of them, `run`, `open_backend`.
     bool account_fold{false};
-    //! --log-detail: each part's worker times its fold with the AcctMeter; off, it reads no clock.
+    //! Each part's worker times its fold with the AcctMeter.
     bool acct_meter{false};
-    //! --log-detail: each storage fold's worker times its fold with the StorMeter; off, it reads no clock.
+    //! Each storage fold's worker times its fold with the StorMeter.
     bool stor_meter{false};
     //! Fewer account updates than this in the block and its account fold stays on the calling thread.
     size_t account_min_updates{kParallelAccountFoldMinUpdates};

@@ -33,7 +33,7 @@
 #include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/processor.hpp>
 #include <zilk_core/core/execution/respec.hpp>
-#include <zilk_core/core/execution/task_meter.hpp>  // steady_wall_ns, thread_cpu_ns, ClassMeter (--log-detail §1.7.1)
+#include <zilk_core/core/execution/task_meter.hpp>  // steady_wall_ns, thread_cpu_ns, ClassMeter (§1.7.1)
 #include <zilk_core/core/execution/tx_capture.hpp>
 #include <zilk_core/core/protocol/blockchain.hpp>
 #include <zilk_core/core/protocol/param.hpp>
@@ -100,7 +100,7 @@ class FaultProbe {
 //! fa.dev.ep's threshold (us): the store device's mean read await over the block.
 inline constexpr uint32_t kFaEpisodeUs = 1500;
 
-//! --log-detail's fa window (plan 4 item 7, plan 5 idea 0): the cgroup and store-device readings
+//! the fa window (plan 4 item 7, plan 5 idea 0): the cgroup and store-device readings
 //! at execute()'s entry and exit, the worker pools' schedstat at its exit. Nothing with the flag off;
 //! a fallback re-run's nested window is not metered, so the block's figures are the outermost
 //! execute()'s.
@@ -151,7 +151,7 @@ silkworm::BackendReads serial_backend_reads(const void* backend) noexcept {
     return static_cast<const DbHostBackend*>(backend)->backend_reads();
 }
 
-//! --log-detail chain meter: the plan's graph joined with the re-exec rows. nullopt when the graph is not ok.
+//! chain meter: the plan's graph joined with the re-exec rows. nullopt when the graph is not ok.
 std::optional<BlockPipeline::Outcome::ChainPlan> chain_plan_of(const silkworm::RespecRun& run,
                                                                const silkworm::ReuseTable::Stats& rs) noexcept {
     try {
@@ -1385,7 +1385,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             }
         }
     } certain_stop{certain_.get(), block.header.number, &certain_finished, &out};
-    // --log-detail's fa meter: cgroup and store-device start/end readings and the worker pools' schedstat.
+    // the fa meter: cgroup and store-device start/end readings and the worker pools' schedstat.
     FaWindow fa_window{fa_meter_, out.fa, true,
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dir : std::string{},
                        cfg_.test_hooks != nullptr ? cfg_.test_hooks->fa_dev_stat : std::string{},
@@ -1731,7 +1731,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 read_memo_->end();
             }
         }
-        // --log-detail (§1.7.3): the serial backend's cold reads join the block's histogram
+        // §1.7.3: the serial backend's cold reads join the block's histogram
         // when the exec stretch closes (below, at the read counts).
         backend.set_detail(true);
 
@@ -1987,14 +1987,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (cfg_.reuse_mode != 0 && !no_reuse_once_ && speculate && reuse_fork_ok) {
             reuse_table.emplace(block.transactions.size(), cfg_.reuse_mode == 2 ? silkworm::ReuseTable::Mode::kApply
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
-            // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
+            // §1.7.2: the awaited-capture figures, and which transactions the
             // pool had stamped (the engine API's marks for this block; null elsewhere).
             if (cfg_.reuse_mode != 2) probe::hit(probe::kReuseShadow);
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
             reuse_table->enable_race_meter();
             if (race_cover_on()) {
-                // Z6M_RACE_COVER: the serial backend's mdbx answers, by transaction. Behind --log-detail too
+                // Z6M_RACE_COVER: the serial backend's mdbx answers, by transaction.
                 // (a measurement mode), never an inherited env on a timed live node.
                 reuse_table->cover.keys.resize(block.transactions.size() + 2);
                 backend.set_cold_keys(&reuse_table->cover);
@@ -2013,7 +2013,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // difference left to pull.
         const uint64_t mf_run = faults.sample();
         const auto t_run = clock::now();
-        // --log-detail: the serial pass starts here; the re-exec rows' arrival times count from it.
+        // the serial pass starts here; the re-exec rows' arrival times count from it.
         if (reuse_table) reuse_table->arr_t0_ns = t_run.time_since_epoch().count();
         dbtrace::mark(dbtrace::kMarkSerial);
         dbtrace::set_role_now(dbtrace::kRoleEngineSerial);
@@ -2202,7 +2202,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             const auto& rs = reuse_table->stats;
             out.reuse_used = true;
             // The re-speculation's class is complete here: its threads were joined above
-            // (§1.7.1). Nothing copied with --log-detail off.
+            // (§1.7.1). Nothing else is copied.
             {
                 out.attrib.respec_mf =
                     static_cast<uint32_t>(std::min<uint64_t>(sp.k_respec.mf.load(std::memory_order_relaxed), UINT32_MAX));
@@ -2242,7 +2242,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.pa = Outcome::PassAhead{a.walks.load(r), a.ran.load(r), a.kept.load(r), a.gas.load(r), a.late.load(r),
                                             a.behind.load(r), a.held, a.failed, a.busy_us.load(r)};
             }
-            // --log-detail (§1.7.2): what each waited-for capture's own run cost, over the
+            // §1.7.2: what each waited-for capture's own run cost, over the
             // block's race waits. Nothing read at the waits with the flag off.
             {
                 out.race_tx.n = reuse_table->race_tx.n;
@@ -2361,7 +2361,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 }
             }
         }
-        // --log-detail (§1.7.5): the block's transactions and their speculative runs
+        // §1.7.5: the block's transactions and their speculative runs
         // split by the pool's warmed marks (poolsplit). The workers' per-transaction
         // slots are read only after the launcher has joined them: here, and in the
         // re-run below (which joins before it carries the first run's figures). Reset
@@ -2584,7 +2584,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // wait here is the time in exactly the reads its db_* count counts: the ones
             // mdbx answered. What the flat cache answered costs reads_ *_hit_ns and lives
             // in us.exec only, beside the execution it blocked.
-            // --log-detail (§1.7.3): those miss windows hold the read meter's own cost
+            // §1.7.3: those miss windows hold the read meter's own cost
             // (the fault samples taken inside them); it leaves the waits it reports, which
             // is a no-op with the flag off (nothing was sampled, own is zero).
             const auto own = backend.miss_own_ns();
@@ -2641,7 +2641,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.majflt.serial = faults_between(mf_run, mf_pf);
         sp.join_launcher(root_writes_only);  // rwo: late_work warms the read-only paths the cut left, before its check
         // The workers' classes are complete here: the launcher has joined them (§1.7.1).
-        // Relaxed loads of sums of relaxed adds; nothing copied with --log-detail off.
+        // Relaxed loads of sums of relaxed adds; nothing else is copied.
         {
             auto us32 = [](uint64_t ns) { return static_cast<uint32_t>(std::min<uint64_t>(ns / 1000, UINT32_MAX)); };
             out.attrib.spec_mf = static_cast<uint32_t>(std::min<uint64_t>(sp.k_spec.mf.load(std::memory_order_relaxed), UINT32_MAX));
@@ -2922,7 +2922,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // (pool_fold.hpp). The re-run after a failed check folds one after another, whatever
         // the flag says.
         std::atomic<size_t> fold_cache_hits{0}, fold_cache_misses{0};
-        // --log-detail (§1.7.1): the fold's workers are a class of their own; the meter is
+        // §1.7.1: the fold's workers are a class of their own; the meter is
         // summed by the tasks through folds_cfg.run and read after the check below. All
         // zero with the flag off (the tasks' meter takes a null class).
         ClassMeter k_fold;

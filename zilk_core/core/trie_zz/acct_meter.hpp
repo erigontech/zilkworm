@@ -1,7 +1,7 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! --log-detail: a fold's split into node-hash time and node-read time, per thread.
+//! a fold's split into node-hash time and node-read time, per thread.
 //! AcctMeter: the account fold (RootChecker and its part workers); StorMeter: the storage folds (the walk's inline folds
 //! and the deferred workers'). While no scope is open a site costs one bool read and no clock read.
 

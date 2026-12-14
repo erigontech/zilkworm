@@ -130,7 +130,7 @@ struct Outcome {
         uint32_t db_account{0}, db_slot{0}, db_code{0};
         //! prefetch: joining the launcher; building the job list (a keccak per account and slot); warming it.
         uint32_t pf_join{0}, pf_jobs{0}, pf_warm{0};
-        //! --log-detail: us from the join's stop to the last worker's chain_warm + drain end (pf_join's warming share).
+        //! us from the join's stop to the last worker's chain_warm + drain end (pf_join's warming share).
         uint32_t pf_join_warm{0};
         //! Config::prefetch_skip_warmed: the paths the prefetch left out because the speculative warming had walked them
         //! into the node cache already (0 when off; paths the join's stop left are warmed; 0 when a throw lost paths).
@@ -155,7 +155,7 @@ struct Outcome {
             //! be run again (late_queued), and the time the sweeping took beside the pass (late_us, in none of
             //! the sums).
             uint32_t late_txs{0}, late_queued{0}, late_us{0};
-            //! --sweep-meter, beside map_us: 1 when the plan's sweep was metered for this block, and its split -- the
+            //! Beside map_us: 1 when the plan's sweep was metered for this block, and its split -- the
             //! read checks (predict_body), the map's inserts (add_versions in predict_add), the queue's dependency
             //! scan, and queueing (jobs_, deps_): all inside map_us minus begin_us, and their sum at most that.
             uint32_t sw{0}, sw_pred_us{0}, sw_add_us{0}, sw_deps_us{0}, sw_jobs_us{0};
@@ -251,11 +251,11 @@ struct Outcome {
             uint32_t validate_first{0}, validate_mdbx{0};
             uint32_t reexec_n{0}, reexec_first{0}, reexec_mdbx{0};
             uint32_t nocap_n{0}, nocap_first{0}, nocap_mdbx{0};
-            //! The rebase lap's split (--log-detail): the recorder's slot notes and the first-touched code bodies
+            //! The rebase lap's split: the recorder's slot notes and the first-touched code bodies
             //! copied twice (the recorder's and the state's intern), and how many each covered.
             uint32_t slot_note{0}, slot_notes{0}, code_copy{0}, code_copies{0};
             //! Plan 6 idea 0: the block's three costliest no-capture executions (Silkworm::NocapTx,
-            //! by db_us + evm_us with --log-detail, db_us alone without), nocap_top_n of them. "ser_nocap_top" on the line.
+            //! by db_us + evm_us), nocap_top_n of them. "ser_nocap_top" on the line.
             ::silkworm::NocapTx nocap_top[::silkworm::SerialStats::kTopNocap];
             uint32_t nocap_top_n{0};
             //! The meter's own cost: laps marked, and what one mark costs (measured once,
@@ -266,7 +266,7 @@ struct Outcome {
             //! sender's nonce (a chain gap), R any other failed check. "none" (no capture) is
             //! spec_exec_missing.
             uint32_t reexec_l{0}, reexec_gap1{0}, reexec_r{0};
-            //! --log-detail: ser_reexec_notqueued split by why no second capture was checked: never queued
+            //! ser_reexec_notqueued split by why no second capture was checked: never queued
             //! (predicted, no job), skipped (queued, then given up), late (running, not published in time).
             uint32_t reexec_nq_never{0}, reexec_nq_skipped{0}, reexec_nq_late{0};
             //! Re-execs by round-two class (ReuseTable::Stats::Rx order): count, wall us, gas, us inside transition().
@@ -320,7 +320,7 @@ struct Outcome {
         bool ok{false};
         uint64_t rbytes{0};
     } io;
-    //! --log-detail (redesign-r2-io.md §1.7.1): the same faults and the off-CPU time
+    //! redesign-r2-io.md §1.7.1: the same faults and the off-CPU time
     //! (wall minus CLOCK_THREAD_CPUTIME_ID) of each thread class's own threads, per
     //! block, one sample pair per task boundary, summed into per-class atomics. The
     //! classes: the executing workers' first run, the re-speculation and the race
@@ -335,7 +335,7 @@ struct Outcome {
         uint32_t fold_mf{0}, fold_off_us{0};
         uint32_t engine_off_us{0};
     } attrib;
-    //! --log-detail (redesign-r2-io.md §1.7.2): what each awaited capture's own run cost,
+    //! redesign-r2-io.md §1.7.2: what each awaited capture's own run cost,
     //! summed over the block's race waits (the wall and the database wait also maxed):
     //! the transaction the serial pass waited for, its wall, its thread CPU, its own
     //! major faults, and the reads that reached mdbx for it and what they waited. Zero
@@ -354,17 +354,17 @@ struct Outcome {
         //! The last awaited tx's gas limit, and what its capture's run used. 0 when nothing was awaited.
         uint64_t gas{0}, gas_used{0};
     } race_tx;
-    //! --log-detail: per tx index, its first capture's publish time in us after the workers' launch; nullopt: none.
+    //! per tx index, its first capture's publish time in us after the workers' launch; nullopt: none.
     std::vector<std::optional<uint32_t>> pub_us;
-    //! --log-detail: one row per serial re-execution (ReuseTable::Stats::RxTx): tx index, class, gas, arrival us
+    //! one row per serial re-execution (ReuseTable::Stats::RxTx): tx index, class, gas, arrival us
     //! after the barrier release.
     std::vector<silkworm::ReuseTable::Stats::RxTx> reexec_tx;
-    //! --log-detail race / no-capture meter: one row per transaction the serial pass ran with no capture or
+    //! race / no-capture meter: one row per transaction the serial pass ran with no capture or
     //! waited for (ReuseTable::Stats::RaceRow).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> race_rows;
     //! --spec-race-serial: one row per raced transaction (cls 2, to and sel set).
     std::vector<silkworm::ReuseTable::Stats::RaceRow> raced_rows;
-    //! --log-detail chain meter: the respec plan's predicted-conflict graph (RespecRun::ChainGraph) joined with
+    //! chain meter: the respec plan's predicted-conflict graph (RespecRun::ChainGraph) joined with
     //! reexec_tx. *_us by Rx class: a row's gas at its class's us/gas. in_*: rows in a component; uin_*: in a ucomp.
     struct ChainPlan {
         uint32_t pred{0}, unpub{0}, comps{0}, members{0}, max{0}, ucomps{0}, umembers{0};
@@ -373,7 +373,7 @@ struct Outcome {
         std::vector<uint32_t> comp, ucomp;  //!< per tx: 1 + component id, 0 none
     };
     std::optional<ChainPlan> chain_plan;
-    //! --log-detail (redesign-r2-io.md §1.7.3): the block's cold reads that reached
+    //! redesign-r2-io.md §1.7.3: the block's cold reads that reached
     //! mdbx, by table (accounts, storage, code, nodes): how many, what they waited,
     //! and the histogram of the major faults one read took (0, 1, 2, 3 or more) --
     //! the drive's latency under the node's real queue depth, and which tables
@@ -392,7 +392,7 @@ struct Outcome {
     struct ColdMissStatic {
         uint32_t acc{0}, of_acc{0}, code{0}, of_code{0};
     } coldmiss_static;
-    //! --log-detail (§1.7.5): the block's transactions split by whether the pool had
+    //! §1.7.5: the block's transactions split by whether the pool had
     //! pre-executed them on this head (the warmed marks EngineApi stamps), and what
     //! their speculative runs cost: the transactions in each class (`*_n`), of them
     //! the ones a speculative worker ran (`*_ran`), those runs' own major faults and
@@ -405,7 +405,7 @@ struct Outcome {
         uint32_t pool_n{0}, pool_ran{0}, pool_mf{0}, pool_cold_us{0}, pool_db_n{0};
         uint32_t np_n{0}, np_ran{0}, np_mf{0}, np_cold_us{0}, np_db_n{0};
     } poolsplit;
-    //! --log-detail: what the pool rounds' flat-cache fills came to since the previous VALID line, by table
+    //! what the pool rounds' flat-cache fills came to since the previous VALID line, by table
     //! (account, slot, code): landed, dropped by the epoch check, kept past an epoch move (--pool-fill-keep), refused
     //! past one, already held; and `hit`, the pool-filled entries a block read for the first time (reads saved).
     //! Docs: docs/host-exec/valid-line.md.
@@ -415,7 +415,7 @@ struct Outcome {
             uint64_t land{0}, drop{0}, kept{0}, rej{0}, held{0}, hit{0};
         } k[3];
     } poolfill;
-    //! --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup counters,
+    //! redesign-r2-io.md §1.7.4: the container's own cgroup counters,
     //! read after the reply, as deltas against the previous block's reading: the
     //! working-set refaults, the pages reclaimed from this cgroup, the change in its
     //! file cache, its major faults, and the "some" I/O stall microseconds of
@@ -430,7 +430,7 @@ struct Outcome {
         //! io.stat reads and bytes (all devices); schedstat run delay summed over the engine + worker threads.
         int64_t rios{0}, rbytes{0}, run_delay_us{0};
     } refault;
-    //! --log-detail (plan 4 item 7, plan 5 idea 0): what the block's faults held. The worker pool's
+    //! plan 4 item 7, plan 5 idea 0: what the block's faults held. The worker pool's
     //! run-queue wait (schedstat) and, over the block, the cgroup's io.stat reads, memory.stat
     //! reclaim and memory.pressure "some" stall time, and the store device's disk statistics.
     //! valid with the flag on once the outermost execute()'s window ran; cgroup/dev mark whether
@@ -446,7 +446,7 @@ struct Outcome {
         uint64_t dev_r{0}, dev_r_us{0}, dev_w_mib{0}, dev_flush{0};
         bool dev_ep{false};
     } fa;
-    //! --log-detail (M2): the flat-cache misses whose lookup found no row -- the reads an
+    //! M2: the flat-cache misses whose lookup found no row -- the reads an
     //! absence filter (plan item 5) would skip -- split by who read: `engine` the engine
     //! thread's backend (the serial pass's and the check's), `awaited` the awaited workers'
     //! runs, `other` the rest of the block's metered readers. Zero with the flag off.
@@ -458,7 +458,7 @@ struct Outcome {
         };
         Kind acc, slot;
     } flat_miss_absent;
-    //! --log-detail: the container's absolute memory levels (MiB; max_mib -1 = no limit)
+    //! the container's absolute memory levels (MiB; max_mib -1 = no limit)
     //! and memory.events deltas since the previous reading (0 on the first), plus the flat
     //! cache's own size. Nothing when the cgroup cannot be read.
     struct Mem {

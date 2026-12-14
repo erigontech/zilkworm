@@ -166,7 +166,7 @@ class TxPool {
     //! transactions the pool holds (so the pipeline recovers only the others),
     //! collect into `warmed` those pre-executed on `head`, and into `hits` every
     //! one the pool holds. Nothing leaves the pool.
-    //! `stamped` / `warmed_marks` (optional, by transaction, --log-detail §1.7.2/§1.7.5):
+    //! `stamped` / `warmed_marks` (optional, by transaction, §1.7.2/§1.7.5):
     //! 1 when the pool holds the transaction / 1 when it pre-executed it on `head`.
     size_t stamp_block(silkworm::Block& block, uint64_t head, std::vector<evmc::bytes32>* warmed,
                        std::vector<evmc::bytes32>* hits,
@@ -177,7 +177,7 @@ class TxPool {
     //! the stamp is a lookup by hash. It does not set senders: the one writer
     //! each transaction has is the pass, and the pool's sender for a hash it
     //! holds is the value that recovery produced anyway (same bytes).
-    //! `stamped` (optional, --log-detail §1.7.2): `stamped->at(i)` = 1 when the pool
+    //! `stamped` (optional, §1.7.2): `stamped->at(i)` = 1 when the pool
     //! holds hash i (the hashes are in transaction order), so the awaited-capture
     //! figures can say whether the pool had stamped the transaction the pass waited for.
     //! `warmed_marks` (optional, §1.7.5): `warmed_marks->at(i)` = 1 when hash i was
@@ -213,7 +213,7 @@ class TxPool {
     }
     static constexpr uint64_t kFreshBlocks = 25;
     void mark_warmed(const std::vector<std::shared_ptr<const Entry>>& entries, uint64_t head);
-    //! Whether the pool still holds `hash` (--pool-warm-dump: a dumped entry that is gone was taken or expired).
+    //! Whether the pool still holds `hash` (a dumped entry that is gone was taken or expired).
     bool has(const evmc::bytes32& hash) const;
 
     //! A blob for a versioned hash, if the pool holds the transaction that

@@ -17,7 +17,7 @@
 #include <span>
 #include <utility>
 
-#include <zilk_core/core/execution/task_meter.hpp>  // TaskMeter (--log-detail §1.7.1)
+#include <zilk_core/core/execution/task_meter.hpp>  // TaskMeter (§1.7.1)
 #include <zilk_core/dev/parallel_folds.hpp>
 #include <zilk_core/node/host_backend_db.hpp>
 #include <zilk_core/node/db_trace.hpp>
@@ -44,7 +44,7 @@ inline std::atomic<unsigned>& parallel_folds_setting() noexcept {
 class PoolFoldBackend final : public ::zilkworm::HostBackend {
   public:
     //! Null when no read transaction can be had (no reader slot left): that worker then
-    //! takes no fold. `hist` (--log-detail §1.7.3): the block's cold-read totals, which
+    //! takes no fold. `hist` (§1.7.3): the block's cold-read totals, which
     //! the destructor joins this backend's own histogram into.
     static std::unique_ptr<::zilkworm::HostBackend> open(const HostDb& db, const prefetch::NodeCache& cache,
                                                          std::atomic<size_t>& hits,
@@ -58,7 +58,7 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
 
     //! What this worker's reads found in the cache and what they had to ask mdbx for,
     //! added to the block's totals (the log's node_cache hits and misses). Its cold-read
-    //! histogram joins the block's too (--log-detail §1.7.3).
+    //! histogram joins the block's too (§1.7.3).
     ~PoolFoldBackend() override {
         hits_.fetch_add(be_.node_cache_hits(), std::memory_order_relaxed);
         misses_.fetch_add(be_.node_cache_misses(), std::memory_order_relaxed);
@@ -98,7 +98,7 @@ class PoolFoldBackend final : public ::zilkworm::HostBackend {
 //! PoolFoldBackend over `cache`, noting nodes into `recorder` (the one the block's
 //! DirectState was attached to). `on_overlay` says the block executes on the batched
 //! catch-up's overlay (its own snapshot captured it): the workers read the same view.
-//! `klass` (--log-detail §1.7.1): the class each fold task's own faults and off-CPU
+//! `klass` (§1.7.1): the class each fold task's own faults and off-CPU
 //! time are summed into, one sample pair per task; null with the flag off.
 //! Everything it refers to must outlive the check.
 inline ::silkworm::cmd::state_transition::ParallelFolds make_parallel_folds(
@@ -112,7 +112,7 @@ inline ::silkworm::cmd::state_transition::ParallelFolds make_parallel_folds(
     pf.run = [&pool, klass](unsigned n, const std::function<void(unsigned)>& fn) {
         pool.parallel_for(n, [&](unsigned t) {
             const dbtrace::RoleScope role{dbtrace::kRoleFoldWorker};
-            // --log-detail: one task of the fold's class, one sample pair; nothing sampled
+            // one task of the fold's class, one sample pair; nothing sampled
             // without a class.
             const TaskMeter tm{klass};
             fn(t);

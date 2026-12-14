@@ -54,7 +54,7 @@ namespace eip7702 = ::silkworm::eip7702;
 namespace {
 
 #ifdef HOST_EXEC
-    //! --log-detail: one clock pair around a copy the rebase lap pays for; off, no clock is read (ns() is 0).
+    //! One clock pair around a copy the rebase lap pays for; off, no clock is read (ns() is 0).
     struct PartTimer {
         explicit PartTimer(bool on) noexcept
             : on_{on}, t0_{on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}} {}

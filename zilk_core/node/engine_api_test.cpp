@@ -1091,8 +1091,8 @@ TEST_CASE("The re-speculation's figures are written as members of the VALID line
         }
         CHECK(tail.ends_with("\"respec_r3_check_us\":" + std::to_string(r.r3_check_us)));
     }
-    SECTION("the sweep meter's split, when the plan's sweep was metered (--sweep-meter)") {
-        // --sweep-meter: the split follows the late sweep's figures and is there only when the block was metered.
+    SECTION("the sweep meter's split, when the plan's sweep was metered") {
+        // The split follows the late sweep's figures and is there only when the block was metered.
         r.sw = 1;
         const std::vector<std::pair<std::string, uint32_t*>> sw_fields = {
             {"sw", &r.sw}, {"sw_pred_us", &r.sw_pred_us}, {"sw_add_us", &r.sw_add_us},

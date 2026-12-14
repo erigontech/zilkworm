@@ -802,7 +802,7 @@ class DirectState : public BlockState {
     //! the meantime) is left alone: it was recorded when it first arrived.
     void commit_probe_journal() noexcept;
 
-    //! --log-detail: time commit_probe_journal's two copies -- the recorder's slot notes and the first-touched code
+    //! time commit_probe_journal's two copies -- the recorder's slot notes and the first-touched code
     //! bodies (the recorder's copy and the state's intern) -- into the probe_* counters. Off: no clock reads.
     void set_probe_meter(bool on) noexcept { probe_meter_ = on; }
     uint64_t probe_slot_note_ns() const noexcept { return probe_slot_note_ns_; }

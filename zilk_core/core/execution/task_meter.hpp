@@ -4,7 +4,7 @@
 //! The measurement meter of redesign-r2-io.md §1.7.1: per thread class, per block,
 //! the class's own major page faults and its off-CPU time (wall minus
 //! CLOCK_THREAD_CPUTIME_ID), taken as one sample pair per task boundary and summed
-//! into per-block per-class atomics. Everything behind --log-detail: a meter whose
+//! into per-block per-class atomics. Everything behind a meter whose
 //! owner passes no class costs a null check, nothing is sampled and nothing is
 //! computed. Task = one unit of the class's work (a transaction run, a warming
 //! chunk, one fold task); the classes are the executing workers' first run, the
@@ -86,8 +86,7 @@ struct ClassMeter {
     }
 };
 
-//! The meter around one task. Null class: nothing sampled (the --log-detail-off
-//! path costs the two null checks and no syscall).
+//! The meter around one task. Null class: nothing sampled (an off path costs the two null checks and no syscall).
 struct TaskMeter {
     ClassMeter* const c;
     const TaskSample a;

@@ -78,11 +78,11 @@ Result<Block> payload_to_block(const char*, const std::optional<evmc::bytes32>&,
 std::string serial_parts_json(const BlockPipeline::Outcome& out);
 //! Plan 4's clocks as "us"."parts" members (`,"xt_pre_us":N,...`), between "rwo_ws_unlink" and "commit".
 std::string p4_parts_json(const BlockPipeline::Outcome& out);
-//! `,"coldmiss_static":{...}` (--log-detail).
+//! `,"coldmiss_static":{...}`.
 std::string coldmiss_static_json(const BlockPipeline::Outcome& out);
-//! `,"refault":{...}` (--log-detail).
+//! `,"refault":{...}`.
 std::string refault_json(const BlockPipeline::Outcome& out);
-//! `,"fa":{...}` (--log-detail, plan 4 item 7's fault attribution).
+//! `,"fa":{...}` (plan 4 item 7's fault attribution).
 std::string fa_json(const BlockPipeline::Outcome& out);
 
 //! The re-speculation's figures (Outcome::Micros::Respec) as members of the VALID line's "us"."parts" object, between the

@@ -135,7 +135,7 @@ void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
     us.warm_late_us = last_rwo_.warm_late_us.load(std::memory_order_relaxed);
 }
 
-// --log-detail (redesign-r2-io.md §1.7.4): the container's own cgroup counters, read
+// redesign-r2-io.md §1.7.4: the container's own cgroup counters, read
 // after the reply (the engine API calls this), as the deltas against the previous
 // block's reading. valid is false when the files cannot be read, and on the first
 // block: there is no previous reading to delta against.

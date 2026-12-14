@@ -128,7 +128,7 @@ class Transaction : public UnsignedTransaction {
     //! recoveries themselves are the scalar libsecp256k1 calls sender()
     //! makes; same results as per-tx sender(), and each tx keeps its cached
     //! sender_ / sender_recovered_ state. Host-only (HOST_EXEC): the caller
-    //! is the node's sender pass, behind --sender-batch-hash.
+    //! is the node's sender pass.
 #ifdef HOST_EXEC
     static void recover_senders(Transaction* const* txs, size_t n);
 #endif
