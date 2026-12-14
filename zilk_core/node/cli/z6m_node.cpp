@@ -387,6 +387,20 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--warm-stream", "on,off,random", nullptr,
      "a run's paths are published at its end, as one queue always did; the in-run feed measured +0.13 [-0.33,+0.57] "
      "on node A and failed its node B smoke"},
+    // Fold P5a (2026-12-14): the warm / prefetch fold-on flags; each value is the record's (a "#" row: the
+    // thread counts and budgets were spelled at other values by old rigs and blocks).
+    {"--prefetch-threads", "#", nullptr, "the prefetch readers are the record's 64"},
+    {"--prewarm-threads", "#", nullptr, "the speculative workers are the record's 64"},
+    {"--warm-width", "#", nullptr, "the warming width is the record's 64"},
+    {"--pool-prewarm-threads", "#", nullptr, "the pool's pre-execution threads are the record's 16"},
+    {"--pool-prewarm-budget", "#", nullptr, "the pool pre-executes the record's 1024 entries per head"},
+    {"--pool-warm-max-age", "#", nullptr, "the pool leaves out entries older than the record's 16 heads"},
+    {"--absent-build-pressure", "#", nullptr, "the build scan pauses at the record's 2500 pages/s"},
+    {"--warm-record-gib", "#", nullptr, "the rewarm budget is the record's: memory limit / 4"},
+    {"--warm-record-threads", "#", nullptr, "the rewarm readers are the record's 8"},
+    {"--warm-record-halflife", "#", nullptr, "the score half-life is the record's 300 blocks"},
+    {"--warm-record-snapshot-s", "#", nullptr, "the record is snapshotted every 600 s idle and at a clean stop"},
+    {"--warm-record-ahead-max", "#", nullptr, "a record taken up to the record's 1536 blocks ahead is used"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -597,9 +611,6 @@ void usage() {
         "                         never passed -- turns batching on at the auto\n"
         "                         cap (1024); an explicit batch keeps its value\n"
         "                         (0 no-commit, 1 per-block, N batches of N).\n"
-        "  --prefetch-threads <n> readers that pull a block's touched trie paths\n"
-        "                         into the page cache before the fold (default\n"
-        "                         64; 0 = off)\n"
         "  --node-cache-mb <n>    keep trie nodes across blocks, up to <n> MiB\n"
         "                         (default 2048; 0 = off)\n"
         "  --cache-persist <dir>  write the cross-block trie nodes (--node-cache-mb)\n"
@@ -737,15 +748,6 @@ void usage() {
         "                         per-address hash containers; identical witness, BAL, diff and\n"
         "                         root. default on; random: per block (a hash of its number).\n"
         "                         VALID line: rebase_acct 0/1\n"
-        "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
-        "                         <n> threads first, to pull its read set into\n"
-        "                         memory (default 64; 0 = off)\n"
-        "  --warm-width <n>       at most <n> threads warm the speculative workers' paths\n"
-        "                         at the same moment, the others that are done wait\n"
-        "                         (default 64; 0 = all of them). Each has a read on the\n"
-        "                         drive: the NVMe answers at its usual latency to some\n"
-        "                         16-32 reads in flight and slowly past that\n"
-        "                         (docs/host-exec/speed-loop.md)\n"
         "  --respec <on|off>\n"
         "                         run the transactions whose speculative capture the serial\n"
         "                         pass is predicted to find stale (a hot token balance, a pool,\n"
@@ -941,14 +943,6 @@ void usage() {
         "                         fed via z6m_pendingTransactions on the diff port,\n"
         "                         serves engine_getBlobs, pre-executes between blocks)\n"
         "  --txpool-max <n>       pool size (default 50000)\n"
-        "  --pool-prewarm-threads <n>\n"
-        "                         threads for the pool's pre-execution between blocks\n"
-        "                         (default 16)\n"
-        "  --pool-prewarm-budget <n>\n"
-        "                         entries the pool pre-executes per head (default 1024)\n"
-        "  --pool-warm-max-age <n>\n"
-        "                         leave out of pre-execution a transaction older than n\n"
-        "                         heads since the pool added it (default 16)\n"
         "  --log-level <info|debug>  what the log carries: info (the default), the\n"
         "                         operator's lines -- the banner, one line per block,\n"
         "                         the 5 s status, catch-up progress, errors; debug,\n"
@@ -1036,12 +1030,9 @@ void usage() {
         "                         beside the store. verify cross-checks every absent\n"
         "                         in mdbx (the gate; 0 false negatives expected)\n"
         "                         (default on)\n"
-        "  --absent-build-pressure <p>  the build scan pauses while the cgroup reclaims\n"
-        "                         more than p pages/s (pgsteal or refaults); after 5 min\n"
-        "                         it goes on at one chunk/s (0 = never; default 2500)\n"
         "  --warm-record <dir>    record the keys execution reads (accounts, slots,\n"
         "                         code; decayed hit score) into <dir>/keys.wrec every\n"
-        "                         --warm-record-snapshot-s and at a clean stop, and at\n"
+        "                         every 600 s idle and at a clean stop, and at\n"
         "                         start re-read the hottest into the page cache before\n"
         "                         and between payloads (values always come from the\n"
         "                         store); a record ahead of the store's head is refused.\n"
@@ -1049,13 +1040,6 @@ void usage() {
         "                         --flat-cache-persist <dir>/flat (default off); with\n"
         "                         --catchup-commit-batch 0 (no-commit) the nodes rider\n"
         "                         is never dumped\n"
-        "  --warm-record-gib <g>  rewarm budget (default 0 = memory limit / 4)\n"
-        "  --warm-record-threads <n>  rewarm readers (default 8)\n"
-        "  --warm-record-halflife <blocks>  score half-life (default 300)\n"
-        "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
-        "  --warm-record-ahead-max <blocks>  use a record taken up to this far ahead of the\n"
-        "                         store head (an unwind; rows are keys, values are re-read)\n"
-        "                         (default 1536, 0 = refuse any)\n"
         "  --verify-account-trie  cross-check every account read against the trie\n"
         "                         (diagnostic, ~7 extra random reads per account)\n"
         "  --diff-port <n>        serve state diffs to other nodes on this port\n"
@@ -1113,11 +1097,7 @@ int main(int argc, char** argv) {
     bool catchup_commit_mem_auto = false;    // --catchup-commit-mem-gb auto: the bound follows the machine
     bool catchup_commit_batch_given = false;
     bool catchup_commit_mem_gb_given = false;
-    unsigned prefetch_threads = node_defaults::kPrefetchThreads;
     bool prefetch_skip_warmed = node_defaults::kPrefetchSkipWarmed;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
-    unsigned prewarm_threads = node_defaults::kPrewarmThreads;
-    unsigned warm_width = node_defaults::kWarmWidth;  // BlockPipeline::Config::warm_width stays 24
-    bool warm_width_given = false;
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     unsigned respec_threads = node_defaults::kRespecThreads;
@@ -1183,9 +1163,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool shared_code_cache = node_defaults::kSharedCodeCache;  // --shared-code-cache
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
-    unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
-    uint32_t pool_prewarm_budget = 1024,
-        pool_warm_max_age = node_defaults::kPoolWarmMaxAge;
     // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
     // workaround for a damaged GC record (2026-10-14/15); on a healthy file
     // they stop free pages from being reused and the file grew 16 GB/h.
@@ -1213,11 +1190,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     uint64_t precompile_cache_min_gas = 50'000;
     uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
-    uint64_t absent_build_pressure = AbsentPacer::kPressurePerSec;  // --absent-build-pressure
     std::string warm_record;  // --warm-record <dir>; empty = off
-    double warm_record_gib = 0, warm_record_halflife = 300;
-    uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
-    uint64_t warm_record_ahead_max = kWarmRecordAheadMax;
     bool txpool_on = true;
     BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
@@ -1292,7 +1265,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--catchup-range") { if (!num("--catchup-range", catchup_range, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-threshold") { if (!num("--catchup-threshold", catchup_threshold, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-dir") catchup_dir = next("--catchup-dir");
-        else if (a == "--prefetch-threads") { if (!num("--prefetch-threads", prefetch_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--parallel-folds") { if (!num("--parallel-folds", parallel_folds, 0, kMaxThreads)) return 2; }
         else if (a == "--parallel-account-fold") {
             parallel_account_fold_given = true;
@@ -1475,26 +1447,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 return 2;
             }
         }
-        else if (a == "--absent-build-pressure") {
-            if (!uint_flag("--absent-build-pressure", next("--absent-build-pressure"), 0, UINT32_MAX, absent_build_pressure))
-                return 2;
-        }
         else if (a == "--warm-record") warm_record = next("--warm-record");
-        else if (a == "--warm-record-gib") {
-            if (!dbl_flag("--warm-record-gib", next("--warm-record-gib"), 0.0, 1024.0, warm_record_gib)) return 2;
-        }
-        else if (a == "--warm-record-halflife") {
-            if (!dbl_flag("--warm-record-halflife", next("--warm-record-halflife"), 1.0, 1e7, warm_record_halflife)) return 2;
-        }
-        else if (a == "--warm-record-threads") {
-            if (!num("--warm-record-threads", warm_record_threads, 1, 256)) return 2;
-        }
-        else if (a == "--warm-record-snapshot-s") {
-            if (!num("--warm-record-snapshot-s", warm_record_snapshot_s, 0, kAnyValue)) return 2;
-        }
-        else if (a == "--warm-record-ahead-max") {
-            if (!num("--warm-record-ahead-max", warm_record_ahead_max, 0, kAnyValue)) return 2;
-        }
         else if (a == "--no-txpool") txpool_on = false;
         else if (a == "--bal") record_bal = BlockPipeline::Config::Bal::kOn;
         else if (a == "--no-bal") record_bal = BlockPipeline::Config::Bal::kOff;
@@ -1502,16 +1455,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
         else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--mdbx-sync-every") { if (!num("--mdbx-sync-every", mdbx_sync_every, 0, kAnyValue)) return 2; }
-        else if (a == "--prewarm-threads") { if (!num("--prewarm-threads", prewarm_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--prefetch-skip-warmed") {
             const std::string v = next("--prefetch-skip-warmed");
             if (v == "on") prefetch_skip_warmed = true;
             else if (v == "off") prefetch_skip_warmed = false;
             else { std::fprintf(stderr, "--prefetch-skip-warmed: on or off\n"); return 2; }
-        }
-        else if (a == "--warm-width") {
-            if (!num("--warm-width", warm_width, 0, kMaxThreads)) return 2;
-            warm_width_given = true;
         }
         else if (a == "--respec") {
             const std::string v = next("--respec");
@@ -1661,9 +1609,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "on") reuse_mode = 2;
             else { std::fprintf(stderr, "--reuse-speculation: off, shadow or on\n"); return 2; }
         }
-        else if (a == "--pool-warm-max-age") { if (!num("--pool-warm-max-age", pool_warm_max_age, 0, kAnyValue)) return 2; }
-        else if (a == "--pool-prewarm-budget") { if (!num("--pool-prewarm-budget", pool_prewarm_budget, 1, kAnyValue)) return 2; }
-        else if (a == "--pool-prewarm-threads") { if (!num("--pool-prewarm-threads", pool_prewarm_threads, 0, kMaxThreads)) return 2; }
         else if (a == "--catchup-log-every") { if (!num("--catchup-log-every", catchup_log_every, 0, kAnyValue)) return 2; }
         else if (a == "--catchup-commit-batch") {
             const std::string v = next("--catchup-commit-batch");
@@ -1812,22 +1757,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // a flag that is merely ignored is warned about, so a command line that started
     // before keeps starting.
     const auto warn = [](const char* what) { std::fprintf(stderr, "warning: %s\n", what); };
-    if (reuse_mode != 0 && prewarm_threads <= 1) {
-        if (!reuse_given) {  // the default wants a pass; the command line says the run has none
-            std::fprintf(stderr,
-                         "warning: --reuse-speculation %s reuses the speculative pass, which --prewarm-threads %u "
-                         "turns off (it needs 2 or more); running without reuse\n",
-                         reuse_mode == 1 ? "shadow" : "on", prewarm_threads);
-            reuse_mode = 0;
-            probe::hit(probe::kDemote);
-        } else {
-            std::fprintf(stderr,
-                         "--reuse-speculation %s reuses the speculative pass, which --prewarm-threads %u "
-                         "turns off (it needs 2 or more)\n",
-                         reuse_mode == 1 ? "shadow" : "on", prewarm_threads);
-            return 2;
-        }
-    }
+    // The thread counts and the pool's budgets are the record's, not flags (fold P5a, 2026-12-13).
+    constexpr unsigned prewarm_threads = node_defaults::kPrewarmThreads;
+    constexpr unsigned prefetch_threads = node_defaults::kPrefetchThreads;
+    constexpr unsigned warm_width = node_defaults::kWarmWidth;
+    constexpr unsigned pool_prewarm_threads = node_defaults::kPoolPrewarmThreads;
+    constexpr uint32_t pool_prewarm_budget = 1024;
+    constexpr uint32_t pool_warm_max_age = node_defaults::kPoolWarmMaxAge;
     if (rebase_acct && *rebase_acct != Knob::Off && reuse_mode != 2) {
         warn("--rebase-acct cuts the applied captures' probe commit, which --reuse-speculation off/shadow does not run");
     }
@@ -1866,19 +1802,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         std::fprintf(stderr, "--exec-start-cap adapt-ab keeps the fixed 2000 us control: drop --exec-start-cap-us\n");
         return 2;
     }
-    if ((exec_start_cap_us_given || (exec_start_cap && *exec_start_cap != CapMode::kFixed)) &&
-        prewarm_threads <= 1) {
-        warn("--exec-start-cap-us has no effect without a speculative pass (--prewarm-threads above 1)");
-    }
-    if (warm_width_given && prewarm_threads <= 1) {
-        warn("--warm-width has no effect without a speculative pass (--prewarm-threads above 1)");
-    }
-    if (chain_warm_given && (chain_warm || chain_warm_random) && prewarm_threads <= 1) {
-        warn("--chain-warm has no effect without a speculative pass (--prewarm-threads above 1)");
-    }
-    if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
-        warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
-    }
     if (!warm_record.empty()) {  // the value caches ride along unless their own flags say where
         if (cache_persist.empty()) cache_persist = warm_record + "/nodes";
         if (flat_cache_persist.empty()) flat_cache_persist = warm_record + "/flat";
@@ -1897,11 +1820,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     // The re-speculation needs the captures of every worker before the serial pass starts (it predicts with
     // the same comparisons the serial pass makes).
-    const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0 && prewarm_threads > 1;
+    const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0;
     if (respec_given && respec && reuse_mode == 0) {
         warn("--respec has no effect without --reuse-speculation shadow or on");
-    } else if (respec_given && respec && prewarm_threads <= 1) {
-        warn("--respec has no effect without a speculative pass (--prewarm-threads above 1)");
     } else if (respec && respec_threads == 0 && respec_threads_given) {
         warn("--respec has no effect with --respec-threads 0");
     } else if (respec_active) {
@@ -1945,8 +1866,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     // The helper pool: the speculative workers and the other threads that serve the pass.
     if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
-        warn("--parallel-folds is more than the helper pool (the larger of --prewarm-threads and "
-             "--prefetch-threads), which is the most it can use");
+        warn("--parallel-folds is more than the helper pool, which is the most it can use");
     }
     if (parallel_account_fold && parallel_folds == 0) {
         if (!parallel_account_fold_given) {  // the default folds beside the storage folds; this run folds none
@@ -1992,9 +1912,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     if (fold_warm_given && (fold_warm || fold_warm_random) && !early_storage_fold) {
         warn("--fold-warm has no effect without --early-storage-fold");
-    }
-    if (fold_warm_given && (fold_warm || fold_warm_random) && prefetch_threads <= 1) {
-        warn("--fold-warm has no effect with the prefetch off (--prefetch-threads <= 1)");
     }
     if (spec_scout == BlockPipeline::Config::Scout::kOff && (scout_miss_budget != 0 || scout_miss_budget_random)) {
         warn("--scout-miss-budget has no effect without --spec-scout");
@@ -2086,8 +2003,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             std::fprintf(stderr,
                          "reader slots: this configuration keeps %llu threads reading the database for "
                          "life (helper pool %llu, re-speculation %llu, request workers %zu, the rest %llu) but it has "
-                         "%llu slots: lower --prewarm-threads, --respec-threads, --prefetch-threads "
-                         "or --workers\n",
+                         "%llu slots: lower --respec-threads or --workers\n",
                          static_cast<unsigned long long>(held), static_cast<unsigned long long>(helpers),
                          static_cast<unsigned long long>(respec_held), workers,
                          static_cast<unsigned long long>(held - helpers - respec_held - workers),
@@ -2200,13 +2116,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_reads_late = warm_reads_late;
     pc.warm_reads_random = warm_reads_random;
     pc.absent_filter = absent_filter;
-    pc.absent_build_pressure = absent_build_pressure;
     pc.warm_record = warm_record;
-    pc.warm_record_bytes = static_cast<uint64_t>(warm_record_gib * static_cast<double>(1ull << 30));
-    pc.warm_record_threads = warm_record_threads;
-    pc.warm_record_halflife = warm_record_halflife;
-    pc.warm_record_snapshot_s = warm_record_snapshot_s;
-    pc.warm_record_ahead_max = warm_record_ahead_max;
     pc.parallel_account_fold = parallel_account_fold;
     pc.acct_fold_deletes = acct_fold_deletes;
     pc.witness_defer = witness_defer;
@@ -2932,9 +2842,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                             static_cast<unsigned long long>(pp.interrupted),
                             static_cast<unsigned long long>(ps.warm_skip_fit),
                             static_cast<unsigned long long>(ps.warm_skip_fee));
-                if (pool_warm_max_age != 0) {  // the counter only moves with the cap on
-                    std::printf(" age=%llu", static_cast<unsigned long long>(ps.warm_skip_age));
-                }
+                std::printf(" age=%llu", static_cast<unsigned long long>(ps.warm_skip_age));  // the cap is always on
                 std::printf("\n");
             }
             std::printf("head %llu  valid=%llu invalid=%llu syncing=%llu accepted=%llu reorg=%llu "
