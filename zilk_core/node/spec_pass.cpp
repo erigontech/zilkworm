@@ -808,7 +808,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         reuse_table->race_reexec_max_gas = spec_race ? cfg.spec_race_reexec_max_gas : 0;
         reuse_table->race_run_cap_us = cfg.spec_race_run_cap_us;
         reuse_table->serial_race = spec_race && cfg.spec_race_reexec_max_gas != 0 && cfg.spec_race_serial;
-        if (cfg.pass_ahead_random) out.pa_arm = pass_ahead_for(cfg, block.header.number);
         reuse_table->per_field = cfg.reuse_per_field;
         if (!spec_race) probe::hit(probe::kRaceOff);
         else if (!reuse_table->serial_race) probe::hit(probe::kSerialRaceOff);
@@ -969,7 +968,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             auto& run = *respec;
             out.us.respec.mode = 1;
             (void)launch_respec(run);
-            const bool pa = reuse_table->serial_race && pass_ahead_for(cfg, block.header.number);
+            const bool pa = reuse_table->serial_race && cfg.pass_ahead;
             if (!(cfg.respec_late_sweep && spec_race)) probe::hit(probe::kLateSweepOff);
             if (!map3_async) probe::hit(probe::kMap3Off);
             if (!fed_defer) probe::hit(probe::kFedOff);

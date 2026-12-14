@@ -352,9 +352,9 @@ class BlockPipeline {
         //! Where the pass would wait with no limit for a capture being made (reexec cap set), it runs
         //! the transaction itself beside the worker; the first to finish wins, the loser's run is dropped.
         bool spec_race_serial{false};  // test hook: the node always races a serial capture (fold P7a)
-        //! --pass-ahead (needs the serial race and the re-speculation): while the pass races a tx, one walker runs the
-        //! txs after it on the version map; the pass tries what it made first (respec.hpp walk_ahead). Random: VALID `pa`.
-        bool pass_ahead{false}, pass_ahead_random{false};
+        //! Needs the serial race and the re-speculation: while the pass races a tx, one walker runs the txs after it
+        //! on the version map; the pass tries what it made first (respec.hpp walk_ahead).
+        bool pass_ahead{false};  // test hook: the node always walks ahead (fold P8a)
         //! With reuse on: a field is compared only where the transaction
         //! observed it. EIP-7702 authorizations no longer make every field of every
         //! account exact (the authorities' nonces still are), and the sender's

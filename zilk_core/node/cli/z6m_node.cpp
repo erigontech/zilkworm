@@ -477,6 +477,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the fed hook's twice-updated supersede always runs on the third round's reader (on)"},
     {"--fixed-off-path", "on,off,random", nullptr,
      "the commit runs on one parked worker and the recorders are freed after the reply (on)"},
+    {"--pass-ahead", "on,off,random", nullptr,
+     "while the pass races a transaction, one thread walks the ones after it on the version map and "
+     "the pass checks what it made first (on)"},
     {"--respec-job-gas", "limit,used,random", nullptr,
      "what must be under 3 M gas for a re-run is the gas the transaction declares (limit); the used "
      "spelling was a near-miss, never re-run"},
@@ -828,12 +831,6 @@ void usage() {
         "                         on the captures that have published; the runs it\n"
         "                         starts for the rest are wasted, never wrong\n"
         "                         (default on)\n"
-        "  --pass-ahead <on|off|random>\n"
-        "                         with the serial race and the re-speculation: while\n"
-        "                         the pass races a transaction, one thread runs the ones\n"
-        "                         after it on the version map; the pass checks what it\n"
-        "                         made first (default on). random: per block, VALID pa\n"
-        "                         0/1; pa_* counters when armed\n"
         "  --note-after-reply <on|off|random>\n"
         "                         run a VALID block's post-execute bookkeeping -- the\n"
         "                         cgroup probe, the note counters, the pool's settled\n"
@@ -986,7 +983,6 @@ int main(int argc, char** argv) {
     constexpr unsigned respec_wait_us = node_defaults::kRespecWaitUs;  // the record's 1000 us for one capture, 6000 us for a block
     bool read_memo = node_defaults::kReadMemo;  // test hook: the node always reads the worker answers first (fold P5b)
     bool spec_race_serial = node_defaults::kSpecRaceSerial;  // test hook: the node always races a serial capture (fold P7a)
-    std::optional<Knob> pass_ahead;        // --pass-ahead
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
     std::optional<Knob> rebase_acct;  // --rebase-acct: the account path's probes in the flat stores
     constexpr unsigned respec_rounds = node_defaults::kRespecRounds;  // the record's 3
@@ -1225,10 +1221,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "on") respec = true;
             else { std::fprintf(stderr, "--respec: on or off\n"); return 2; }
             respec_given = true;
-        }
-        else if (a == "--pass-ahead") {
-            pass_ahead = parse_knob(next("--pass-ahead"), true);
-            if (!pass_ahead) { std::fprintf(stderr, "--pass-ahead: on, off or random\n"); return 2; }
         }
         else if (a == "--rebase-acct") {
             rebase_acct = parse_knob(next("--rebase-acct"), true);
@@ -1670,8 +1662,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fed_defer = node_defaults::kFedDefer;
     pc.fixed_off_path = node_defaults::kFixedOffPath;
     pc.spec_race_serial = spec_race_serial;
-    pc.pass_ahead = knob_or(pass_ahead, node_defaults::kPassAhead) == Knob::On;
-    pc.pass_ahead_random = pass_ahead == Knob::Random;
+    pc.pass_ahead = node_defaults::kPassAhead;
     pc.shared_node_cache_bytes = node_cache_mb << 20;
     pc.record_bal = record_bal;
     pc.flat_cache_bytes = flat_cache_mb << 20;
@@ -1794,7 +1785,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("spec_race", pc.spec_race);
         pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
         pr("spec_race_serial", pc.spec_race_serial);
-        pr("pass_ahead", pc.pass_ahead + 2 * pc.pass_ahead_random);
+        pr("pass_ahead", pc.pass_ahead);
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);

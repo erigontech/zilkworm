@@ -1169,7 +1169,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                  ",\"srace_ser_us\":" + std::to_string(job.out.srace->ser_us) +
                                                  ",\"srace_wkr_us\":" + std::to_string(job.out.srace->wkr_us)
                                            : std::string{}) +
-                                (job.out.pa_arm ? ",\"pa\":" + std::to_string(*job.out.pa_arm ? 1 : 0) : std::string{}) +
                                 (job.out.pa ? ",\"pa_walks\":" + std::to_string(job.out.pa->walks) +
                                                   ",\"pa_ran\":" + std::to_string(job.out.pa->ran) +
                                                   ",\"pa_kept\":" + std::to_string(job.out.pa->kept) +

@@ -870,7 +870,6 @@ struct RigOptions {
     uint32_t max_readers{0}; //!< the database's reader table (0: the default)
     bool race_serial{false};         //!< Config::spec_race_serial
     bool pass_ahead{false};          //!< Config::pass_ahead
-    bool pass_ahead_random{false};   //!< Config::pass_ahead_random
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
     bool chain_warm{false};          //!< Config::chain_warm
     bool warm_reads_late{false};     //!< Config::warm_reads_late
@@ -930,7 +929,6 @@ struct Rig {
         pc.fed_defer = o.fed_defer;
         pc.spec_race_serial = o.race_serial;
         pc.pass_ahead = o.pass_ahead;
-        pc.pass_ahead_random = o.pass_ahead_random;
         pc.nocap_ahead = o.nocap_ahead;
         pc.nocap_ahead_threads = 4;
         pc.nocap_ahead_min_gas = 100'000;
@@ -2970,8 +2968,7 @@ TEST_CASE("BlockPipeline: --chain-warm with --root-writes-only and --prefetch-sk
 }
 
 TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker runs the ones after it; the pass checks "
-          "what it made, the block is the control's, and the random arm is the block's draw",
-          "[node][spec][pipeline][race][respec][srace][pa][arms]") {
+          "what it made, and the block is the control's", "[node][spec][pipeline][race][respec][srace][pa]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
     const RigOptions base{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 100'000, .exec_start_cap_us = 1000,
@@ -2983,9 +2980,6 @@ TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker run
     rigs.add("pa_r3", on);
     on.respec_rounds = 2;
     rigs.add("pa_r2", on);
-    RigOptions rnd = base;
-    rnd.pass_ahead_random = true;
-    rigs.add("pa_random", rnd);
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 6; ++i) senders.push_back(acct(1300 + i));
     const evmc::address contract = silkworm::create_address(senders[0], 0);
@@ -3012,7 +3006,6 @@ TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker run
     }
     std::mt19937_64 rng{31};
     std::set<uint8_t> set_slots;
-    size_t arms_seen[2] = {0, 0};
     uint32_t walks = 0, ran = 0, held = 0;
     // 10 blocks, then more (up to 40) until a walker capture was held: how far the walker gets is timing
     for (uint64_t blk = 0; blk < 40 && (blk < 10 || held == 0); ++blk) {
@@ -3041,8 +3034,6 @@ TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker run
             CHECK_FALSE(outs[k].reuse_fallback);
         }
         CHECK_FALSE(outs[1].pa.has_value());
-        CHECK_FALSE(outs[1].pa_arm.has_value());
-        CHECK_FALSE(outs[2].pa_arm.has_value());
         for (size_t k : {size_t{2}, size_t{3}}) {
             REQUIRE(outs[k].pa.has_value());
             const auto& a = *outs[k].pa;
@@ -3051,18 +3042,12 @@ TEST_CASE("BlockPipeline: --pass-ahead: while the pass races a tx the walker run
             ran += a.ran;
             held += a.held;
         }
-        REQUIRE(outs[4].pa_arm.has_value());
-        CHECK(*outs[4].pa_arm == pass_ahead_arm(rigs.number + 1));
-        CHECK(outs[4].pa.has_value() == *outs[4].pa_arm);
-        ++arms_seen[*outs[4].pa_arm ? 1u : 0u];
         ++rigs.number;
     }
     INFO("walks " << walks << ", ran " << ran << ", held " << held);
     CHECK(walks > 0);
     CHECK(ran > 0);
     CHECK(held > 0);
-    CHECK(arms_seen[0] > 0);
-    CHECK(arms_seen[1] > 0);
 }
 
 namespace {

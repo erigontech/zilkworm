@@ -512,7 +512,6 @@ struct Outcome {
     };
     std::optional<SerialRace> srace;
     //! The block's --pass-ahead random arm; unset otherwise.
-    std::optional<bool> pa_arm;
     //! --pass-ahead armed on this block (ReuseTable::PassAhead): walkers, captures made, kept / over gas (not run), runs
     //! the pass overtook, times it overtook the walker, the pass's checks held / failed, the walkers' wall time (us).
     struct PassAhead {
