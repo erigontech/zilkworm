@@ -406,7 +406,7 @@ struct Outcome {
         uint32_t np_n{0}, np_ran{0}, np_mf{0}, np_cold_us{0}, np_db_n{0};
     } poolsplit;
     //! what the pool rounds' flat-cache fills came to since the previous VALID line, by table
-    //! (account, slot, code): landed, dropped by the epoch check, kept past an epoch move (--pool-fill-keep), refused
+    //! (account, slot, code): landed, dropped by the epoch check, kept past an epoch move, refused
     //! past one, already held; and `hit`, the pool-filled entries a block read for the first time (reads saved).
     //! Docs: docs/host-exec/valid-line.md.
     struct PoolFill {

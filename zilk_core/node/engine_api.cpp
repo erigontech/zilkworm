@@ -1700,10 +1700,9 @@ Result<void> EngineApi::unwind_nolock(uint64_t block, std::vector<BlockPtr>* unw
     // closed: the write below needs the thread to hold none).
     keep_canonical_nolock(block, unwound);
     // The head the caches are tagged with, and what the unwind does to them:
-    // with --cache-targeted-unwind, only the keys the rolled-back blocks'
-    // undo records name are brought back to what the database is restored
-    // to, after the unwind has landed; without it, nothing the caches hold
-    // may survive either write, whether or not the unwind commits.
+    // the keys the rolled-back blocks' undo records name are brought back
+    // to what the database is restored to, after the unwind has landed;
+    // a collection that fell short drops both caches whole instead.
     const auto tagged = pipe_.head();
     // The write transaction comes before the caches are dropped: the no-commit
     // mode refuses it (never_commit) and answers the caller without having

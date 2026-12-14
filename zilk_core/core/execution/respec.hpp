@@ -939,7 +939,7 @@ class VersionMap {
 //! the bytes. A worker that ran "no code" under such a hash would record a capture that holds against the real state, and
 //! applying it would be wrong (a run's gas, its writes, its logs), and the EVM would keep the analysis of the empty code under
 //! that hash in its code cache -- the worker's own, where the next run of that code finds it, and the process-wide one if
-//! --shared-code-cache is on and this was the first run of that code. So an account whose code the overlay cannot give is
+//! the process-wide shared code cache and this was the first run of that code. So an account whose code the overlay cannot give is
 //! shown as absent (the capture then fails its check against a real state that has it, or was made on a state that has
 //! not), and `unserved()` says it happened, whichever way the code was asked for.
 class RespecOverlay final : public zilkworm::HostBackend {

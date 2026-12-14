@@ -16,7 +16,7 @@ struct Stats {
     uint64_t hits{0}, hit_gas{0}, stores{0};
 };
 
-// 0 = off. The node sets it per block (--precompile-cache); one block executes at a time.
+// 0 = off. The node sets it per block; one block executes at a time.
 void set_min_gas(uint64_t min_gas) noexcept;
 uint64_t min_gas() noexcept;
 

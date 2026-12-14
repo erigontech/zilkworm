@@ -1073,7 +1073,7 @@ class BlockPipeline {
     //! executing_block_ names the block execute() is running, so a different payload's dispatch does not
     //! take the readers from it.
     std::unique_ptr<CertainPrefetch> certain_;
-    std::unique_ptr<BlockReadMemo> read_memo_;  //!< --read-memo (null off)
+    std::unique_ptr<BlockReadMemo> read_memo_;  //!< null off
     CapAdapt cap_adapt_;  //!< --exec-start-cap adapt: the per-(gas bucket, level) scores, carried across blocks
     //! --spec-scout auto: ScoutAuto::pack of the state scout_auto_step keeps over the blocks so far.
     std::atomic<uint64_t> scout_auto_{0};

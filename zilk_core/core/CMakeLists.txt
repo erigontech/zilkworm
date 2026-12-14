@@ -29,7 +29,7 @@ add_subdirectory(crypto/bn254_mcl)
 # Host-only (x86-64 Linux) startup hooks: the MODEXP self-check, BLAKE2F SIMD kernels; each returns early unless on.
 add_subdirectory(crypto/modexp_native)
 add_subdirectory(crypto/blake2f_simd)
-# Host only: precompile results by input (--precompile-cache).
+# Host only: precompile results by input.
 add_subdirectory(crypto/precompile_cache)
 
 set(SILKWORM_CORE_PUBLIC_LIBS

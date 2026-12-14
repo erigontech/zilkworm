@@ -1,5 +1,5 @@
 #pragma once
-// --read-memo: the block's backend answers, put by its speculative workers and read by the engine thread before the
+// The block's backend answers, put by its speculative workers and read by the engine thread before the
 // shared flat cache (design: z6m-loop/design/loop-delta-1210.md, change 2).
 //
 // Invariant: an entry is what DbHostBackend answered for the key at the block's read snapshot (one mdbx txn id, no
