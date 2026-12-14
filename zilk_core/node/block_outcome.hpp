@@ -141,9 +141,6 @@ struct Outcome {
         //! in none of the sums. Glossary: docs/host-exec/valid-line.md.
         uint32_t warm_jobs{0}, warm_distinct{0}, warm_done{0}, warm_threads{0};
         uint32_t warm_max{0}, warm_mean{0}, warm_span{0}, warm_tail{0}, warm_width{0}, warm_peak{0};
-        //! --warm-yield: the drains' time in the switch's way, the paths it left unwarmed, and the paths warmed after
-        //! it went on (the reads in flight). 0 with the flag off.
-        uint32_t warm_yield_us{0}, warm_yield_jobs{0}, warm_yield_bypass{0};
         //! --warm-reads: the paths of each class (written in the block / read-only) and the warming threads' own major
         //! faults over each class's pre-reply drain. A key a later transaction writes is in the written class.
         uint32_t warm_ro_keys{0}, warm_wr_keys{0}, warm_ro_mf{0}, warm_wr_mf{0};
@@ -284,8 +281,6 @@ struct Outcome {
         //! finish_deferred join; execute() entry (pin, fault samples) and exit (stats dtors, guards + unpin).
         uint32_t xt_pre_us{0}, xt_insert_us{0}, xt_respec_us{0}, xt_rest_us{0}, fin_defer_us{0};
         uint32_t ent_pin_us{0}, ent_fault_us{0}, exit_stats_us{0}, exit_pin_us{0};
-        //! --p4-double-read: serial-pass flat-cache hits, the first read's wall and an immediate second lookup's.
-        uint32_t dbl_n{0}, dbl_first_us{0}, dbl_second_us{0};
         //! --p4-certain: the certain keys the reader pool issued, of them already held in the flat cache, and
         //! its read time (beside execution: in none of the sums).
         uint32_t certain_n{0}, certain_hit{0}, certain_us{0};
@@ -513,8 +508,6 @@ struct Outcome {
     std::optional<bool> fold_parts_arm;
     //! The block's --fold-warm arm when the flag is on or random and the early folds ran; unset otherwise.
     std::optional<bool> fold_warm_arm;
-    //! The block's --warm-yield arm when the flag is on or random and the warming ran; unset otherwise.
-    std::optional<bool> warm_yield_arm;
     //! The block's --rebase-acct arm when the flag is on or random; unset otherwise.
     std::optional<bool> rebase_acct_arm;
     //! The block's --loop-code-ref arm when the flag is on or random; unset otherwise.
@@ -581,8 +574,7 @@ struct Outcome {
     //! Nodes one storage owner lost for its per-owner cap during the block;
     //! and, over the process's life, its blocks written at VALID and its
     //! targeted unwinds.
-    size_t shared_owner_evict{0};
-    uint64_t shared_wt{0}, shared_targeted{0};
+    uint64_t shared_targeted{0};
     //! The flat-state cache (FlatCache) during this block, all threads: rows it
     //! answered (hits) and rows that went to mdbx and were offered back (misses),
     //! per kind; the hits of the serial pass alone; and what it holds.
@@ -603,8 +595,7 @@ struct Outcome {
     //! Rows a single owner lost for its per-owner cap during the block; and,
     //! over the process's life, the blocks written into the cache at VALID and
     //! the targeted unwinds applied (nothing dropped).
-    size_t flat_owner_evictions{0};
-    uint64_t flat_wt{0}, flat_targeted{0};
+    uint64_t flat_targeted{0};
     //! Database reads execution issued (unique keys, DirectState dedups)
     //! and the time spent waiting for them (Micros::db_account/db_slot/db_code).
     //! With the flat cache on,

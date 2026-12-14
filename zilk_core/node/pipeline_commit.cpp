@@ -103,7 +103,6 @@ void BlockPipeline::apply_caches(const BlockWriteSet& ws, std::chrono::steady_cl
     if (t_shared != nullptr) *t_shared = std::chrono::steady_clock::now();
     ancestor_cache_.advance(ws.header);
     flat_cache_.apply(ws);
-    if (warm_rec_) warm_rec_->note_written(ws);  // the w bit; nothing without --warm-refill
 }
 
 void BlockPipeline::read_commit_phases(Outcome::Micros& us) const noexcept {
@@ -182,7 +181,6 @@ BlockPipeline::Outcome::Refault BlockPipeline::take_refault(Outcome::Mem* mem) {
     }
     rd_prev_ = std::move(rd);
     if (cg_have_) {
-        pressure_.note(cg_prev_, s);
         r = refault_delta(cg_prev_, s);
         r.run_delay_us = static_cast<int64_t>(rd_delta / 1000);
     }
@@ -353,7 +351,7 @@ BlockPipeline::SharedNodesIo BlockPipeline::load_shared_nodes(const std::filesys
     // The load itself leaves the cache as a cold start left it when its file
     // fails half-way (cache_persist.hpp); the report says which it was.
     auto r = cache_persist::load(shared_nodes_, dir, h.number, h.hash, h.state_root,
-                                 /*keep_others=*/cfg_.warm_refill);  // the refill reads a stale dump's positions
+                                 /*keep_others=*/false);
     shared_nodes_load_ = r;
     return r;
 }
