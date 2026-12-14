@@ -445,6 +445,10 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--mdbx-lifo", nullptr, nullptr,
      "LIFO reclaim is always on (the record's; without it the mean was +5.8%)"},
     {"--mdbx-augment-limit", "#", nullptr, "the free-list scan window is the record's 1048576 pages"},
+    // Fold P7a (2026-12-14): the race / reuse fold-on flags; each value is the record's. The Config members stay
+    // as test hooks, so the booleans accept every spelling the old rigs and arm files used.
+    {"--reuse-per-field", "on,off", nullptr,
+     "a reuse table compares a field only where the transaction observed it (on)", nullptr, false, true},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -909,17 +913,6 @@ void usage() {
         "                         is a request worker, which stays pinned, and the\n"
         "                         txpool's pre-execution is not kept off the CPU: it is\n"
         "                         not the engine's alone\n"
-        "  --reuse-per-field [on|off]\n"
-        "                         compare a field only where the transaction\n"
-        "                         observed it. EIP-7702 authorizations\n"
-        "                         no longer make every field of every account exact\n"
-        "                         (their nonces still are: an authorization applies\n"
-        "                         only on the authority's nonce), and the sender's\n"
-        "                         balance is its validation threshold (gas_limit *\n"
-        "                         max fee + value, + the blob fees) instead of a read.\n"
-        "                         What the code read exactly (BALANCE, SELFBALANCE,\n"
-        "                         a SELFDESTRUCT's recipient) is still exact. on (the\n"
-        "                         default; bare --reuse-per-field = on)\n"
         "  --reuse-speculation <off|shadow|on>\n"
         "                         keep the speculative pass's per-transaction\n"
         "                         results; shadow validates and compares them\n"
@@ -1095,7 +1088,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
     bool payload_scan_random = false;   // --payload-scan random: each newPayload request draws scan or parse
     bool payload_scan = node_defaults::kPayloadScan;  // --payload-scan: strict newPayload scan streaming txs to the front pass
-    bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
+    bool reuse_per_field = node_defaults::kReusePerField;        // test hook: the node always compares per field (fold P7a)
     int engine_cpu = -1;
     // A steady point every this many committed blocks (HostDb::Options::sync_every,
     // recipe §6.2): a power loss costs at most this many blocks behind the last
@@ -1403,16 +1396,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--spec-race-reexec-max-gas") {
             if (!num("--spec-race-reexec-max-gas", spec_race_reexec_max_gas, 0, kAnyValue)) return 2;
             spec_race_reexec_max_gas_given = true;
-        }
-        else if (a == "--reuse-per-field") {
-            // Bare = on, the switch production ran; an on|off value rides when
-            // given, so the default can be turned off (--reuse-per-field off).
-            if (i + 1 < argc && (std::string_view{argv[i + 1]} == "on" || std::string_view{argv[i + 1]} == "off")) {
-                reuse_per_field = std::string_view{argv[i + 1]} == "on";
-                ++i;
-            } else {
-                reuse_per_field = true;
-            }
         }
         else if (a == "--engine-cpu") {
             unsigned n = 0;

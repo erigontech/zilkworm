@@ -376,7 +376,7 @@ class BlockPipeline {
         //! account exact (the authorities' nonces still are), and the sender's
         //! balance is its validation threshold, not a read. Off: the exact sender
         //! balance and the strict EIP-7702 check, as before.
-        bool reuse_per_field{false};
+        bool reuse_per_field{false};  // test hook: the node always compares per field (fold P7a)
         //! Pin the thread that executes blocks to this CPU (-1 = no pinning)
         //! while it executes one: the serial pass gets a core of its own while
         //! the speculative workers run beside it. The threads it starts leave
