@@ -460,7 +460,8 @@ void configure(BlockPipeline::Config& pc, const EngineOptions& o) {
 //! configuration was live.
 struct Engagement {
     uint64_t blocks{0}, reuse_used{0}, early_mode1{0}, early_mode2{0}, early_used{0}, rwo{0}, folds_parallel{0},
-        acct_fold_mode1{0}, acct_fold_dels{0}, scanned{0}, memo_blocks{0}, memo_hits{0};
+        acct_fold_mode1{0}, acct_fold_dels{0}, scanned{0}, memo_blocks{0}, memo_hits{0}, wset_keys{0}, wset_elig{0},
+        wset_disagree{0}, wset_disagree_r{0};
     void note(const BlockPipeline::Outcome& out) {
         ++blocks;
         reuse_used += out.reuse_used;
@@ -473,6 +474,10 @@ struct Engagement {
         acct_fold_dels += out.us.acct_fold_dels > 0;
         memo_blocks += out.memo_hits > 0;
         memo_hits += out.memo_hits;
+        wset_keys += out.us.ser.wset_keys;
+        wset_elig += out.us.ser.wset_elig;
+        wset_disagree += out.us.ser.wset_disagree;
+        wset_disagree_r += out.us.ser.wset_disagree_r;
     }
     std::string line() const {
         return "engaged: blocks=" + std::to_string(blocks) + " reuse_used=" + std::to_string(reuse_used) +
@@ -481,7 +486,9 @@ struct Engagement {
                " folds_parallel=" + std::to_string(folds_parallel) + " acct_fold_mode1=" + std::to_string(acct_fold_mode1) +
                " acct_fold_dels=" + std::to_string(acct_fold_dels) +
                " scanned=" + std::to_string(scanned) + " memo_blocks=" + std::to_string(memo_blocks) +
-               " memo_hits=" + std::to_string(memo_hits);
+               " memo_hits=" + std::to_string(memo_hits) + " wset_keys=" + std::to_string(wset_keys) +
+               " wset_elig=" + std::to_string(wset_elig) + " wset_disagree=" + std::to_string(wset_disagree) +
+               " wset_disagree_r=" + std::to_string(wset_disagree_r);
     }
 };
 Engagement g_engaged;
