@@ -449,6 +449,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
     // as test hooks, so the booleans accept every spelling the old rigs and arm files used.
     {"--reuse-per-field", "on,off", nullptr,
      "a reuse table compares a field only where the transaction observed it (on)", nullptr, false, true},
+    {"--spec-race-serial", "on,off,random", nullptr,
+     "where the pass would wait with no limit for a capture a worker is making, it always runs the transaction "
+     "itself beside the worker (on); the first to finish wins"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -870,12 +873,6 @@ void usage() {
         "                         more than it saved. Lighter transactions nobody has\n"
         "                         begun are still executed at once (default 500000;\n"
         "                         0 = the bounded waits above)\n"
-        "  --spec-race-serial <on|off|random>\n"
-        "                         with --spec-race-reexec-max-gas > 0: where the pass\n"
-        "                         would wait for a capture a worker is making, it runs\n"
-        "                         the transaction itself at once; the first to finish\n"
-        "                         wins and the other's run is dropped (default on).\n"
-        "                         random: each block draws on/off; VALID has srace 0/1\n"
         "  --pass-ahead <on|off|random>\n"
         "                         with --spec-race-serial and the re-speculation: while\n"
         "                         the pass races a transaction, one thread runs the ones\n"
@@ -1045,7 +1042,7 @@ int main(int argc, char** argv) {
     bool fed_defer_given = false;
     bool fed_defer_random = false;  // --fed-defer random
     std::optional<Knob> fixed_off_path;  // --fixed-off-path
-    std::optional<Knob> spec_race_serial;  // --spec-race-serial
+    bool spec_race_serial = node_defaults::kSpecRaceSerial;  // test hook: the node always races a serial capture (fold P7a)
     std::optional<Knob> pass_ahead;        // --pass-ahead
     std::optional<Knob> note_after_reply;  // --note-after-reply: the note work runs after the reply
     bool respec_job_gas_used = false;    // --respec-job-gas used
@@ -1336,10 +1333,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             pass_ahead = parse_knob(next("--pass-ahead"), true);
             if (!pass_ahead) { std::fprintf(stderr, "--pass-ahead: on, off or random\n"); return 2; }
         }
-        else if (a == "--spec-race-serial") {
-            spec_race_serial = parse_knob(next("--spec-race-serial"), true);
-            if (!spec_race_serial) { std::fprintf(stderr, "--spec-race-serial: on, off or random\n"); return 2; }
-        }
         else if (a == "--rebase-acct") {
             rebase_acct = parse_knob(next("--rebase-acct"), true);
             if (!rebase_acct) { std::fprintf(stderr, "--rebase-acct: on, off or random\n"); return 2; }
@@ -1591,13 +1584,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (spec_race_reexec_max_gas_given && !spec_race) {
         warn("--spec-race-reexec-max-gas has no effect without --spec-race on, whose waits it shapes");
     }
-    if (spec_race_serial && *spec_race_serial != Knob::Off && (!spec_race || spec_race_reexec_max_gas == 0)) {
-        warn("--spec-race-serial has no effect without --spec-race on and --spec-race-reexec-max-gas > 0");
-    }
-    const Knob pass_ahead_k = pass_ahead.value_or(node_defaults::kPassAhead ? Knob::On : Knob::Off);
-    if (pass_ahead_k != Knob::Off && spec_race_serial && *spec_race_serial == Knob::Off) {
-        warn("--pass-ahead has no effect without --spec-race-serial");
-    }
     if (exec_start_cap && (*exec_start_cap == CapMode::kRandom || *exec_start_cap == CapMode::kAdapt) &&
         exec_start_cap_us_given) {
         std::fprintf(stderr, "--exec-start-cap random/adapt draws the cap itself: drop --exec-start-cap-us\n");
@@ -1843,8 +1829,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fed_defer_random = fed_defer_random;
     pc.fixed_off_path = knob_or(fixed_off_path, node_defaults::kFixedOffPath) == Knob::On;
     pc.fixed_off_path_random = fixed_off_path == Knob::Random;
-    pc.spec_race_serial = knob_or(spec_race_serial, node_defaults::kSpecRaceSerial) == Knob::On;
-    pc.spec_race_serial_random = spec_race_serial == Knob::Random;
+    pc.spec_race_serial = spec_race_serial;
     pc.pass_ahead = knob_or(pass_ahead, node_defaults::kPassAhead) == Knob::On;
     pc.pass_ahead_random = pass_ahead == Knob::Random;
     pc.respec_job_gas_used = respec_job_gas_used;
@@ -1970,7 +1955,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("shared_node_cache_bytes", pc.shared_node_cache_bytes);
         pr("spec_race", pc.spec_race);
         pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
-        pr("spec_race_serial", pc.spec_race_serial + 2 * pc.spec_race_serial_random);
+        pr("spec_race_serial", pc.spec_race_serial);
         pr("pass_ahead", pc.pass_ahead + 2 * pc.pass_ahead_random);
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);

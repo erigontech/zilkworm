@@ -870,7 +870,6 @@ struct RigOptions {
     bool read_probe{false};  //!< TestHooks::spec_read_probe_for_test is set (to Probe::read)
     uint32_t max_readers{0}; //!< the database's reader table (0: the default)
     bool race_serial{false};         //!< Config::spec_race_serial
-    bool race_serial_random{false};  //!< Config::spec_race_serial_random
     bool pass_ahead{false};          //!< Config::pass_ahead
     bool pass_ahead_random{false};   //!< Config::pass_ahead_random
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
@@ -932,7 +931,6 @@ struct Rig {
         pc.map3_async = o.map3_async;
         pc.fed_defer = o.fed_defer;
         pc.spec_race_serial = o.race_serial;
-        pc.spec_race_serial_random = o.race_serial_random;
         pc.pass_ahead = o.pass_ahead;
         pc.pass_ahead_random = o.pass_ahead_random;
         pc.nocap_ahead = o.nocap_ahead;
@@ -2546,8 +2544,8 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: a heavy transaction nobody
 }
 
 TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is making; whoever wins, the block is the "
-          "control's, and the random arm is the block's draw",
-          "[node][spec][pipeline][race][respec][srace][arms]") {
+          "control's",
+          "[node][spec][pipeline][race][respec][srace]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
     rigs.add("wait", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
@@ -2556,8 +2554,6 @@ TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is mak
                        .read_probe = true, .race_serial = true});
     rigs.add("srace_respec", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
                               .respec = true, .respec_late_sweep = true, .read_probe = true, .race_serial = true});
-    rigs.add("srace_random", {.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1, .exec_start_cap_us = 1000,
-                              .respec = true, .read_probe = true, .race_serial_random = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(600 + i));
     const evmc::address contract = silkworm::create_address(senders[0], 0);
@@ -2583,7 +2579,6 @@ TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is mak
     }
     std::mt19937_64 rng{29};
     std::set<uint8_t> set_slots;
-    size_t arms_seen[2] = {0, 0};
     uint32_t raced = 0, ser = 0, wkr = 0;
     for (int blk = 0; blk < 12; ++blk) {
         std::vector<silkworm::Transaction> txs;
@@ -2611,8 +2606,6 @@ TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is mak
         }
         // off: no figures; on: a race is won by one side
         CHECK_FALSE(outs[1].srace.has_value());
-        CHECK_FALSE(outs[1].srace_arm.has_value());
-        CHECK_FALSE(outs[2].srace_arm.has_value());
         for (size_t k : {size_t{2}, size_t{3}}) {
             REQUIRE(outs[k].srace.has_value());
             CHECK(outs[k].srace->ser + outs[k].srace->wkr + outs[k].srace->tie == outs[k].srace->n);
@@ -2621,17 +2614,11 @@ TEST_CASE("BlockPipeline: --spec-race-serial: the pass runs what a worker is mak
             ser += outs[k].srace->ser + outs[k].srace->tie;
             wkr += outs[k].srace->wkr;
         }
-        REQUIRE(outs[4].srace_arm.has_value());
-        CHECK(*outs[4].srace_arm == serial_race_arm(rigs.number + 1));
-        CHECK(outs[4].srace.has_value() == *outs[4].srace_arm);
-        ++arms_seen[*outs[4].srace_arm ? 1u : 0u];
         ++rigs.number;
     }
     INFO("raced " << raced << ", won by the pass " << ser << ", by the worker " << wkr);
     CHECK(raced > 0);
     CHECK(ser > 0);
-    CHECK(arms_seen[0] > 0);
-    CHECK(arms_seen[1] > 0);
 }
 
 TEST_CASE("BlockPipeline: --spec-race-serial: a monster a worker holds is run by the pass at once, the worker's run "

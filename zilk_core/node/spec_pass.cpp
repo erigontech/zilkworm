@@ -807,8 +807,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         reuse_table->race_budget_us = cfg.spec_race_budget_us;
         reuse_table->race_reexec_max_gas = spec_race ? cfg.spec_race_reexec_max_gas : 0;
         reuse_table->race_run_cap_us = cfg.spec_race_run_cap_us;
-        reuse_table->serial_race = spec_race && cfg.spec_race_reexec_max_gas != 0 && serial_race_for(cfg, block.header.number);
-        if (cfg.spec_race_serial_random) out.srace_arm = reuse_table->serial_race;
+        reuse_table->serial_race = spec_race && cfg.spec_race_reexec_max_gas != 0 && cfg.spec_race_serial;
         if (cfg.pass_ahead_random) out.pa_arm = pass_ahead_for(cfg, block.header.number);
         reuse_table->per_field = cfg.reuse_per_field;
         if (!spec_race) probe::hit(probe::kRaceOff);

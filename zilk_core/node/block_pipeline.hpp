@@ -364,10 +364,9 @@ class BlockPipeline {
         //! mark it left, so the wait is finite without it -- the cap is for a bug, and how often it fires is
         //! counted on the VALID line (spec_race_run_caps).
         uint32_t spec_race_run_cap_us{200'000};
-        //! --spec-race-serial: where the pass would wait with no limit for a capture being made (reexec cap set), it runs
+        //! Where the pass would wait with no limit for a capture being made (reexec cap set), it runs
         //! the transaction itself beside the worker; the first to finish wins, the loser's run is dropped.
-        bool spec_race_serial{false};
-        bool spec_race_serial_random{false};  //!< each block draws on/off (VALID `srace`); wins over spec_race_serial
+        bool spec_race_serial{false};  // test hook: the node always races a serial capture (fold P7a)
         //! --pass-ahead (needs the serial race and the re-speculation): while the pass races a tx, one walker runs the
         //! txs after it on the version map; the pass tries what it made first (respec.hpp walk_ahead). Random: VALID `pa`.
         bool pass_ahead{false}, pass_ahead_random{false};

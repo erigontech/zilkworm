@@ -480,8 +480,6 @@ struct Outcome {
     std::optional<bool> late_sweep_arm;
     //! The engine's reads the block memo answered; the workers' entries in it.
     uint32_t memo_hits{0}, memo_puts{0};
-    //! The block's --spec-race-serial random arm; unset otherwise.
-    std::optional<bool> srace_arm;
     //! The block's --map3-async random arm; unset otherwise.
     std::optional<bool> map3_async_arm;
     //! The block's --fed-defer random arm; unset otherwise.
