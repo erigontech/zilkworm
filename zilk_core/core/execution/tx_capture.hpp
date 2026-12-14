@@ -309,18 +309,20 @@ struct alignas(64) SerialStats {
     //! call) wrote it. disagree = eligible yet its compare failed; *_r = second/third/pass-ahead checks; code = no compare.
     //! Timing is sampled (1 check / apply in kSample): *_ns are the sampled checks' and applies' own, scaled on output.
     struct Wset {
-        static constexpr uint32_t kSample = 8;
+        static constexpr uint32_t kSample = 16;
         uint32_t keys{0}, elig{0}, skip_ok{0}, disagree{0}, disagree_r{0}, edges{0};
         uint32_t checks{0}, s_keys{0}, s_elig{0}, applies{0}, s_applies{0}, s_post{0};
-        uint64_t elig_ns{0}, r_ns{0}, code_ns{0}, pre_ns{0}, note_ns{0}, clk_ns{0};
+        uint64_t elig_ns{0}, r_ns{0}, code_ns{0}, pre_ns{0}, note_ns{0}, clk_ns{0}, clear_ns{0};
         static uint64_t scale(uint64_t ns, uint64_t all, uint64_t sampled) noexcept {
             return sampled != 0 ? ns * all / sampled : 0;
         }
         uint64_t elig_est() const noexcept { return scale(elig_ns, elig, s_elig); }
         uint64_t r_est() const noexcept { return scale(r_ns, elig, s_elig); }
         uint64_t code_est() const noexcept { return scale(code_ns, elig, s_elig); }
-        //! lookups (a timed check's post-pass per key x all keys) + the sampled checks' clock reads + set updates
-        uint64_t own_est() const noexcept { return scale(pre_ns, keys, s_keys) + clk_ns + scale(note_ns, applies, s_applies); }
+        //! lookups (a timed check's post-pass per key x all keys) + the sampled checks' clock reads + set updates + clear
+        uint64_t own_est() const noexcept {
+            return scale(pre_ns, keys, s_keys) + clk_ns + scale(note_ns, applies, s_applies) + clear_ns;
+        }
         uint32_t first_tx{UINT32_MAX};  //!< the first disagreement: tx index, 'A'/'S', address
         char first_kind{0};
         evmc::address first_addr{};

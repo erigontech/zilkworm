@@ -738,7 +738,11 @@ ValidationResult ExecutionProcessor::execute_block(std::vector<Receipt>& receipt
     // with the meter off, `ser` is null and every call below is a test of it.
     SerialStats* const ser = reuse_ != nullptr ? &reuse_->ser : nullptr;
     const SerialFrame block_frame{ser, SerialStats::kBlock};
-    written_.clear();
+    {
+        const auto t0 = ser != nullptr ? WsClock::now() : WsClock::time_point{};
+        written_.clear();
+        if (ser != nullptr) ser->wset.clear_ns += ns_since(t0) + 2 * clock_read_ns();
+    }
     wset_track_ = ser != nullptr;
     wset_ok_ = true;
 #endif
