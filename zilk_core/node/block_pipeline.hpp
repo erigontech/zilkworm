@@ -547,10 +547,10 @@ class BlockPipeline {
         bool nocap_ahead{false};  // test hook: the node always walks ahead (fold P5a)
         unsigned nocap_ahead_threads{16};
         uint64_t nocap_ahead_min_gas{1'000'000};
-        //! --precompile-cache: precompile calls priced >= precompile_cache_min_gas answered by input across blocks
-        //! (core/crypto/precompile_cache.hpp). Off on a re-run; a re-run that follows a hit clears it. Random: per block, VALID line `pcache`.
-        bool precompile_cache{false}, precompile_cache_random{false};
-        uint64_t precompile_cache_min_gas{50'000};
+        //! Precompile calls priced >= precompile_cache_min_gas answered by input across blocks
+        //! (core/crypto/precompile_cache.hpp); off on a re-run, and a re-run that follows a hit clears it.
+        bool precompile_cache{false};  // test hook: the node always caches precompiles (fold P5b)
+        uint64_t precompile_cache_min_gas{50'000};  // the record's price floor
         //! A walk is run by one shared worker until it has queued this many call frames (a loop of calls), then by
         //! all of them; a walk still narrow after NocapAhead::kNarrowJobs frames is dropped. 0: wide from the start.
         uint32_t nocap_ahead_wide_at{32};

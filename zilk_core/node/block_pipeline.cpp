@@ -1590,11 +1590,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // kind of wrong answer, so a block that got one gets a re-run from the database.
     AbsenceFilter* const absent_filter = db_.absent_filter().get();
     const uint64_t absent0 = absent_filter != nullptr ? absent_filter->counters().absent : 0;
-    // --precompile-cache: the block's arm, off on a re-run by min_gas 0, and cleared by a re-run when
-    // it answered for the failed run (rerun_without_reuse). The block's share of the counters is the
-    // difference.
-    if (cfg_.precompile_cache || cfg_.precompile_cache_random) {
-        const bool on = (cfg_.precompile_cache || precompile_cache_arm(block.header.number)) && !no_reuse_once_;
+    // The precompile cache's arm, off on a re-run by min_gas 0, and cleared by a re-run when it answered for
+    // the failed run (rerun_without_reuse). The block's share of the counters is the difference.
+    if (cfg_.precompile_cache) {
+        const bool on = !no_reuse_once_;
         out.pcache_arm = on;
         silkworm::precompile_cache::set_min_gas(on ? cfg_.precompile_cache_min_gas : 0);
     }

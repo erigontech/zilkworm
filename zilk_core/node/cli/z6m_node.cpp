@@ -438,6 +438,10 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--read-memo", "on,off,random", nullptr,
      "the engine always reads the block's speculative worker answers before the flat cache (on); "
      "a re-run, an overlay block and a closed memo still read the cache"},
+    {"--precompile-cache", "on,off,random", nullptr,
+     "a precompile call priced >= 50000 is always answered from the process-wide cache (on); a re-run "
+     "bypasses it and a re-run after a hit clears it"},
+    {"--precompile-cache-min-gas", "#", nullptr, "the precompile cache's price floor is the record's 50000"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -963,14 +967,6 @@ void usage() {
         "                         (default 0: every miss a placeholder, v1); random per block\n"
         "                         0 or 16, VALID line scout_budget 0/16, us.parts\n"
         "                         scout_budget_reads\n"
-        "  --precompile-cache <on|off|random>\n"
-        "                         a precompile call priced >= --precompile-cache-min-gas is\n"
-        "                         answered from a process-wide cache keyed by its exact input\n"
-        "                         (16 shards, 4096 entries, FIFO); off on a block's re-run. Default on;\n"
-        "                         random per block, VALID line pcache 0/1, us.parts\n"
-        "                         pcache_hits/hit_gas/stores (the block's share)\n"
-        "  --precompile-cache-min-gas <n>\n"
-        "                         its price floor, n >= 1 (default 50000)\n"
         "  --absent-filter <off|on|verify>\n"
         "                         a bloom filter over the store's flat keys: a\n"
         "                         flat-cache miss it answers absent skips the mdbx\n"
@@ -1126,8 +1122,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool code_readahead = node_defaults::kCodeReadahead;  // test hook: the node always readsaheads code (fold P5a)
     bool chain_warm = node_defaults::kChainWarm;  // test hook: the node always warms chains (fold P5a)
     bool nocap_ahead = node_defaults::kNocapAhead;  // test hook: the node always walks ahead (fold P5a)
-    bool precompile_cache = node_defaults::kPrecompileCache, precompile_cache_random = false;  // --precompile-cache
-    uint64_t precompile_cache_min_gas = 50'000;
+    bool precompile_cache = node_defaults::kPrecompileCache;  // test hook: the node always caches precompiles (fold P5b)
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
     std::string warm_record;  // --warm-record <dir>; empty = off
     bool txpool_on = true;
@@ -1292,15 +1287,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 std::fprintf(stderr, "--spec-scout: on, off, random or auto\n");
                 return 2;
             }
-        }
-        else if (a == "--precompile-cache") {
-            const auto k = parse_knob(next("--precompile-cache"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--precompile-cache: on, off or random\n"); return 2; }
-            precompile_cache = *k == Knob::On;
-            precompile_cache_random = *k == Knob::Random;
-        }
-        else if (a == "--precompile-cache-min-gas") {
-            if (!num("--precompile-cache-min-gas", precompile_cache_min_gas, 1, kAnyValue)) return 2;
         }
         else if (a == "--absent-filter") {
             const std::string v = next("--absent-filter");
@@ -1936,8 +1922,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.chain_warm = chain_warm;
     pc.nocap_ahead = nocap_ahead;
     pc.precompile_cache = precompile_cache;
-    pc.precompile_cache_random = precompile_cache_random;
-    pc.precompile_cache_min_gas = precompile_cache_min_gas;
     pc.warm_reads_late = warm_reads_late;
     pc.warm_reads_random = warm_reads_random;
     pc.absent_filter = absent_filter;
@@ -1973,7 +1957,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
         pr("chain_warm", pc.chain_warm);
         pr("nocap_ahead", pc.nocap_ahead);
-        pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
+        pr("precompile_cache", pc.precompile_cache);
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("code_readahead", pc.code_readahead);

@@ -112,7 +112,7 @@ struct Outcome {
         uint32_t nocap_ahead_reads{0}, nocap_ahead_us{0};
         //! --nocap-ahead: the workers' CPU inside walks (us), and what the pass's end waited for them (us).
         uint32_t nocap_ahead_cpu_us{0}, nocap_ahead_stop_us{0};
-        //! --precompile-cache: the block's share of calls answered from the cache, their gas, results stored.
+        //! The block's share of the precompile calls answered from the cache, their gas, results stored.
         uint32_t pcache_hits{0}, pcache_hit_gas{0}, pcache_stores{0};
         //! --nocap-ahead: walks that went wide (a call loop), and walks dropped narrow.
         uint32_t nocap_ahead_wide{0}, nocap_ahead_cut{0};
@@ -506,7 +506,7 @@ struct Outcome {
     std::optional<bool> chain_warm_arm;
     //! The block's --nocap-ahead arm when the flag is on or random and the block has a reuse table; unset otherwise.
     std::optional<bool> nocap_ahead_arm;
-    //! The block's --precompile-cache arm when the flag is on or random; unset otherwise.
+    //! The block's precompile-cache arm (0 on a re-run); unset when the cache is off.
     std::optional<bool> pcache_arm;
     std::optional<bool> sweep_in_wait_arm;  //!< --sweep-in-wait off|on|random: 1 = the block's captures were prepared in the wait
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset
