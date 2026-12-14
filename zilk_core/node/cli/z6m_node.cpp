@@ -465,6 +465,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--respec-wait-us", "#", nullptr,
      "the serial pass waits the record's 1000 us for a capture a thread is making, and 6000 us in all "
      "for a block"},
+    {"--respec-rounds", "#", nullptr, "the re-speculation runs the record's 3 rounds"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -807,17 +808,6 @@ void usage() {
         "                         capture used (used). Changes what is run, never what is\n"
         "                         applied; used/random are refused with --respec off. random: draws\n"
         "                         limit/used (a hash of its number); its VALID line has job_gas 0/1\n"
-        "  --respec-rounds <2|3>  how many rounds the re-speculation runs (default 3, which\n"
-        "                         production runs; 2-vs-3 is a later measured step). 3: the\n"
-        "                         second captures the serial pass\n"
-        "                         is predicted to find stale are run again too, against the state\n"
-        "                         the second captures leave (the twice-updated overlay), and the\n"
-        "                         serial pass tries that third capture where the second one failed,\n"
-        "                         before it falls back to executing the transaction. The third\n"
-        "                         round runs on the same threads as the second, once they have\n"
-        "                         drained it, and its waits share the second's budget, so nothing\n"
-        "                         here can stretch a payload beyond that budget; a third capture\n"
-        "                         that fails or is missing falls back exactly as without it\n"
         "  --map3-async <on|off|random>\n"
         "                         fill the third round's map (respec.hpp map3_) on a task of the\n"
         "                         re-speculation's pool, in the sweep's transaction order, instead\n"
@@ -1039,8 +1029,7 @@ int main(int argc, char** argv) {
     bool respec_job_gas_given = false;
     bool respec_job_gas_random = false;  // --respec-job-gas random
     std::optional<Knob> rebase_acct;  // --rebase-acct: the account path's probes in the flat stores
-    unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
-    bool respec_rounds_given = false;
+    constexpr unsigned respec_rounds = node_defaults::kRespecRounds;  // the record's 3
     size_t node_cache_mb = node_defaults::kNodeCacheMb;
 std::string cache_persist;       // --cache-persist <dir>; empty = off
     std::string flat_cache_persist;  // --flat-cache-persist <dir>; empty = off
@@ -1333,10 +1322,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else { std::fprintf(stderr, "--respec-job-gas: limit, used or random\n"); return 2; }
             respec_job_gas_given = true;
         }
-        else if (a == "--respec-rounds") {
-            if (!num("--respec-rounds", respec_rounds, 2, 3)) return 2;
-            respec_rounds_given = true;
-        }
         else if (a == "--exec-start-cap") {
             const std::string v = next("--exec-start-cap");
             if (v == "fixed") exec_start_cap = CapMode::kFixed;
@@ -1600,22 +1585,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         return 2;
     }
     if (!respec &&
-        (respec_rounds_given ||
-         respec_late_sweep_given || map3_async_given ||
+        (respec_late_sweep_given || map3_async_given ||
          fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
-        warn("--respec-rounds, "
-             "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
+        warn("--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
              "and --sweep-in-wait "
              "have no effect without --respec on");
-    } else if (respec_rounds_given && respec_rounds >= 3 && !respec_active) {
-        warn("--respec-rounds 3 has no effect without the re-speculation (--respec on, --reuse-speculation, "
-             "--prewarm-threads above 1, --respec-threads above 0)");
-    }
-    if (map3_async_given && respec_rounds < 3) {
-        warn("--map3-async has no effect without --respec-rounds 3: the map it fills is the third round's");
-    }
-    if (fed_defer_given && respec_rounds < 3) {
-        warn("--fed-defer has no effect without --respec-rounds 3: the supersede it defers is the third round's");
     }
     if (respec_late_sweep_given && respec_active && (respec_late_sweep || respec_late_sweep_random) && !spec_race) {
         warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
