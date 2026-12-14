@@ -856,6 +856,8 @@ class BlockPipeline {
     std::atomic<bool> nocap_ahead_fault_for_test{false};
     //! Test only: frames the --nocap-ahead workers have run since construction (0: flag off).
     uint64_t nocap_ahead_jobs_for_test() const noexcept { return nocap_ahead_ ? nocap_ahead_->jobs_total() : 0; }
+    //! Test only: blocks until the --nocap-ahead workers have run `jobs` frames in all (0: no walk).
+    void wait_nocap_jobs_for_test(uint64_t jobs) const noexcept;
 
   private:
     HostDb& db_;

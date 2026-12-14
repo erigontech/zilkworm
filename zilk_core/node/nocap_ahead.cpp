@@ -61,12 +61,11 @@ void NocapAhead::arm(Ctx ctx) noexcept {
     armed_ = ctx_.db != nullptr && ctx_.block != nullptr && ctx_.chain != nullptr;
 }
 
-void NocapAhead::wait_jobs(uint64_t jobs, std::chrono::steady_clock::time_point deadline) noexcept {
-    const uint64_t target = jobs_total_.load(std::memory_order_relaxed) + jobs;
-    jobs_waiting_.store(true, std::memory_order_relaxed);
+void NocapAhead::wait_jobs_total(uint64_t jobs, std::chrono::steady_clock::time_point deadline) noexcept {
+    jobs_waiters_.fetch_add(1, std::memory_order_relaxed);
     std::unique_lock lk{mu_};
-    jobs_cv_.wait_until(lk, deadline, [&] { return jobs_total_.load(std::memory_order_relaxed) >= target; });
-    jobs_waiting_.store(false, std::memory_order_relaxed);
+    jobs_cv_.wait_until(lk, deadline, [&] { return jobs_total_.load(std::memory_order_relaxed) >= jobs; });
+    jobs_waiters_.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void NocapAhead::start_pending() noexcept {
@@ -359,7 +358,7 @@ void NocapAhead::serve() noexcept {
                     reads_.fetch_add(reads, std::memory_order_relaxed);
                     jobs_.fetch_add(1, std::memory_order_relaxed);
                     jobs_total_.fetch_add(1, std::memory_order_relaxed);
-                    if (jobs_waiting_.load(std::memory_order_relaxed)) jobs_cv_.notify_all();
+                    if (jobs_waiters_.load(std::memory_order_relaxed) != 0) jobs_cv_.notify_all();
                 }
             }
         }

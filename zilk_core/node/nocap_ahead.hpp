@@ -98,8 +98,8 @@ class NocapAhead {
     unsigned threads() const noexcept { return static_cast<unsigned>(threads_.size()); }
     //! Frames run since construction (tests: a walk ran on a block that reports no figures).
     uint64_t jobs_total() const noexcept { return jobs_total_.load(std::memory_order_relaxed); }
-    //! Test: blocks until `jobs` more frames have run or the deadline (a spin would starve the nice-19 walkers).
-    void wait_jobs(uint64_t jobs, std::chrono::steady_clock::time_point deadline) noexcept;
+    //! Test: blocks until `jobs` frames have run in all or the deadline (a spin would starve the nice-19 walkers).
+    void wait_jobs_total(uint64_t jobs, std::chrono::steady_clock::time_point deadline) noexcept;
 
     //! Before the serial pass.
     void arm(Ctx ctx) noexcept;
@@ -152,7 +152,7 @@ class NocapAhead {
     unsigned n_runs_{0};     // written by the engine thread under mu_; the workers read it under mu_
     std::atomic<uint32_t> txs_{0}, early_{0}, wide_{0}, cut_{0}, jobs_{0}, dropped_{0}, reads_{0};
     std::atomic<uint64_t> ns_{0}, cpu_ns_{0}, jobs_total_{0};
-    std::atomic<bool> jobs_waiting_{false};  // a waiter is in wait_jobs: workers notify then
+    std::atomic<unsigned> jobs_waiters_{0};  // waiters in wait_jobs_total: workers notify then
     int engine_cpu_{-1};
     std::vector<std::thread> threads_;
 };
