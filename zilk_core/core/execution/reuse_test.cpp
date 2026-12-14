@@ -818,7 +818,18 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
     expect("wset keys", w.keys, uint64_t{s.keys[BackendReads::kAccount]} + s.keys[BackendReads::kSlot] + s.keys[BackendReads::kCode]);
     expect("wset eligible", w.elig, uint64_t{w.skip_ok} + w.disagree);
     at_most("wset round disagreements", w.disagree_r, w.disagree);
-    if (!pass.tamper) expect("wset first-capture disagreements", w.disagree - w.disagree_r, 0);
+    if (!pass.tamper && w.disagree - w.disagree_r != 0) {
+        // which earlier captures' diffs wrote the address (a worker chain predecessor's write the pass did not make)
+        std::string by;
+        for (size_t j = 0; j < w.first_tx && j < caps.size(); ++j) {
+            if (!caps[j]) continue;
+            for (const auto& m : caps[j]->diff.modified_accounts)
+                if (m.addr == w.first_addr) by += " " + std::to_string(j);
+        }
+        out.add("meter: wset first-capture disagreements " + std::to_string(w.disagree - w.disagree_r) + ": tx " +
+                std::to_string(w.first_tx) + " " + w.first_kind + " " + hex(w.first_addr) +
+                ", earlier captures writing it:" + by);
+    }
     if (st.conflict == 0 && !r2) {
         expect("account keys, no check failed", s.keys[BackendReads::kAccount], accounts);
         expect("slot keys, no check failed", s.keys[BackendReads::kSlot], slots);

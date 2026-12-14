@@ -350,6 +350,13 @@ void ExecutionProcessor::run_message_ahead(const Transaction& txn, const evmc_me
     evmone::state::run_message_ahead(view, evm1_block_, hashes, tx, revision(), vm_, msg, hook);
 }
 
+void ExecutionProcessor::wset_first(SerialStats::Wset& w, char kind, const evmc::address& a) const noexcept {
+    if (w.first_tx != UINT32_MAX) return;
+    w.first_tx = access_index_ - 1;
+    w.first_kind = kind;
+    w.first_addr = a;
+}
+
 bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& txn, std::string* why,
                                        SerialLap* lap, SerialStats::Id charge_as) noexcept {
     auto fail = [&](char kind, const evmc::address& a, const char* field) noexcept {
@@ -401,6 +408,7 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
             probe.exists ? std::optional{probe.view} : std::nullopt;
         if (const char* field = check.mismatch(r, now)) {
             wclock.failed(e);
+            if (e) wset_first(*ws, 'A', r.addr);
             return fail('A', r.addr, field);
         }
         wclock.held(e);
@@ -413,6 +421,7 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
         wclock.at(e);
         if (direct_.peek_storage(s.addr, s.key) != s.value) {
             wclock.failed(e);
+            if (e) wset_first(*ws, 'S', s.addr);
             return fail('S', s.addr, "slot");
         }
         wclock.held(e);
