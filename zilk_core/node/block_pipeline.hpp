@@ -885,7 +885,6 @@ class BlockPipeline {
     HostDb& db_;
     Config cfg_;
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
-    std::atomic<bool> overlay_quiet_{true};  //!< no batched catch-up block since the last drained per-block start
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir
     //! Z6M_DEBUG_FOLD set to anything but empty or "0" at construction: the

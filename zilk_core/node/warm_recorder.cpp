@@ -642,11 +642,6 @@ std::vector<std::pair<WarmNote, float>> WarmRecorder::ranked_(uint64_t h, size_t
     return out;
 }
 
-std::vector<std::pair<WarmNote, float>> WarmRecorder::ranked(size_t max_rows) {
-    drain();
-    return ranked_(height_.load(std::memory_order_relaxed), max_rows);
-}
-
 double WarmRecorder::score_of(const WarmKey& k) {
     const uint64_t h = height_.load(std::memory_order_relaxed);
     std::lock_guard lk{map_mu_};

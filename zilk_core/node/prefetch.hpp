@@ -188,29 +188,6 @@ class SharedNodeCache {
         insert_new_(std::string{reinterpret_cast<const char*>(kb), klen}, hash, rlp);
     }
 
-    //! A read transaction's head (HostDb meta head + hash).
-    struct Head {
-        uint64_t number{0};
-        evmc::bytes32 hash{};
-    };
-    //! fill() for a reader outside the block pipeline (--warm-refill) whose read txn is at `at`. Under the tag lock, so no tag
-    //! operation interleaves: inserted only while tagged with exactly `at`, where every entry is that head's row; the next tag
-    //! operation moves it like any other. True if inserted.
-    bool fill_at(const Head& at, const evmc::bytes32& owner, std::span<const uint8_t> path, const evmc::bytes32& hash,
-                 ByteView rlp) {
-        if (!enabled()) return false;
-        std::lock_guard tl{tag_mu_};
-        if (!valid_.load() || tag_number_ != at.number || tag_hash_ != at.hash) return false;
-        uint8_t kb[kMemKeyMax];
-        const size_t klen = encode_mem_key(owner, path, kb);
-        return insert_new_(std::string{reinterpret_cast<const char*>(kb), klen}, hash, rlp);
-    }
-    //! Tagged with exactly `at`.
-    bool tagged_at(const Head& at) const {
-        if (!enabled()) return false;
-        std::lock_guard tl{tag_mu_};
-        return valid_.load() && tag_number_ == at.number && tag_hash_ == at.hash;
-    }
     //! The encoded position is held (no hit counted).
     bool holds(std::string_view key) const {
         if (!enabled() || !valid_.load(std::memory_order_acquire)) return false;
@@ -666,11 +643,10 @@ class SharedNodeCache {
 
 //! Walks the stored trie `owner` along `key`, reading every node position on the way (root-relative nibble paths; ends where a fold
 //! would stop). Returns the positions read. With `shared`, a held position is taken from it and one read from mdbx is offered to it; the
-//! walk and the per-block cache are the same either way. `fill_head` (the refill): rt's head, offered through fill_at.
+//! walk and the per-block cache are the same either way.
 inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::bytes32& owner,
                         const evmc::bytes32& key, std::vector<CachedNode>* capture = nullptr,
-                        NodeCache* cache = nullptr, SharedNodeCache* shared = nullptr,
-                        const SharedNodeCache::Head* fill_head = nullptr) {
+                        NodeCache* cache = nullptr, SharedNodeCache* shared = nullptr) {
 
     uint8_t nib[64];
     for (size_t i = 0; i < 32; ++i) {
@@ -700,13 +676,7 @@ inline size_t warm_path(const HostDb& db, const HostDb::Txn& rt, const evmc::byt
             HostDb::set_read_site(HostDb::kSiteOther);
             if (!node) return n;
             if (shared != nullptr) {
-                // fill_head: rt's head; a refused fill means the tag moved, so the walk is of no use.
-                if (fill_head == nullptr) {
-                    shared->fill(owner, pos, node->first, node->second);
-                } else if (!shared->fill_at(*fill_head, owner, pos, node->first, node->second) &&
-                           !shared->tagged_at(*fill_head)) {
-                    return n + 1;
-                }
+                shared->fill(owner, pos, node->first, node->second);
             }
         }
         ++n;
