@@ -328,7 +328,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--state-cache-gb", nullptr, nullptr,
      "--node-cache-mb and --flat-cache-mb set the caches: the both-at-once spelling is removed", nullptr, true},
     {"--sender-batch-hash", "off", nullptr, "the batched sender hash was never measured at block level and is removed"},
-    {"--mdbx-fifo", nullptr, nullptr, "LIFO reclaim is the only mode (--mdbx-lifo)", nullptr, true},
+    {"--mdbx-fifo", nullptr, nullptr, "LIFO reclaim is the only mode", nullptr, true},
     {"--mdbx-writemap", nullptr, nullptr, "the MDBX_WRITEMAP experiment is removed", nullptr, true},
     {"--mdbx-nordahead", nullptr, nullptr, "the MDBX_NORDAHEAD experiment is removed", nullptr, true},
     {"--sync-commit", nullptr, nullptr, "the commit is always on the background thread (Config::async_commit's test hook stays)",
@@ -442,6 +442,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "a precompile call priced >= 50000 is always answered from the process-wide cache (on); a re-run "
      "bypasses it and a re-run after a hit clears it"},
     {"--precompile-cache-min-gas", "#", nullptr, "the precompile cache's price floor is the record's 50000"},
+    {"--mdbx-lifo", nullptr, nullptr,
+     "LIFO reclaim is always on (the record's; without it the mean was +5.8%)"},
+    {"--mdbx-augment-limit", "#", nullptr, "the free-list scan window is the record's 1048576 pages"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -922,13 +925,6 @@ void usage() {
         "                         results; shadow validates and compares them\n"
         "                         against the real execution, on applies them\n"
         "                         (default on)\n"
-        "  --mdbx-augment-limit <pages>\n"
-        "                         how far mdbx scans its free list for a contiguous\n"
-        "                         run before growing the file (default 1048576;\n"
-        "                         0 = mdbx's own, 1/3 of the database)\n"
-        "  --mdbx-lifo            reclaim newest-freed pages first (MDBX_LIFORECLAIM), the\n"
-        "                         default; with a small augment limit this skirts a damaged\n"
-        "                         GC record, but leaks space on a healthy file\n"
         "  --mdbx-sync-every <n>  a steady point (mdbx_env_sync) every n committed\n"
         "                         blocks, so a power loss costs at most n blocks\n"
         "                         behind the last one replied VALID (default 8;\n"
@@ -1101,14 +1097,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool payload_scan = node_defaults::kPayloadScan;  // --payload-scan: strict newPayload scan streaming txs to the front pass
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
-    // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
-    // workaround for a damaged GC record (2026-10-14/15); on a healthy file
-    // they stop free pages from being reused and the file grew 16 GB/h.
-    // 1 M pages (4 GB of free pages per allocation scan): measured on the
-    // rebuilt file 2026-10-15 -- commits 1.1 s -> 0.2 s against mdbx's own
-    // limit (1/3 of the database), file growth 0.13 GB over 30 blocks.
-    size_t mdbx_augment_limit = 1u << 20;
-    bool mdbx_lifo = node_defaults::kMdbxLifo;
     // A steady point every this many committed blocks (HostDb::Options::sync_every,
     // recipe §6.2): a power loss costs at most this many blocks behind the last
     // one replied VALID. 0 = no periodic sync (today's behaviour without the flag).
@@ -1302,8 +1290,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--bal") record_bal = BlockPipeline::Config::Bal::kOn;
         else if (a == "--no-bal") record_bal = BlockPipeline::Config::Bal::kOff;
         else if (a == "--txpool-max") { if (!num("--txpool-max", txpool_max, 0, kAnyValue)) return 2; }
-        else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
-        else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--mdbx-sync-every") { if (!num("--mdbx-sync-every", mdbx_sync_every, 0, kAnyValue)) return 2; }
         else if (a == "--respec") {
             const std::string v = next("--respec");
@@ -1972,7 +1958,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("fold_warm", pc.fold_warm);
         pr("front_overlap", pc.front_overlap);
         pr("map3_async", pc.map3_async + 2 * pc.map3_async_random);
-        pr("mdbx_lifo", mdbx_lifo);
+        pr("mdbx_lifo", node_defaults::kMdbxLifo);
         pr("mdbx_sync_every", mdbx_sync_every);
         pr("note_after_reply", pc.note_after_reply + 2 * pc.note_after_reply_random);
         pr("p4_certain", pc.p4_certain);
@@ -2036,8 +2022,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // sets in one transaction, several MB per block: the same room a range
     // apply asks for, so its dirty pages stay in memory until the commit.
     if (catchup_commit_batch >= 2) dbo.dirty_pages_limit = 4u << 20;
-    dbo.rp_augment_limit = mdbx_augment_limit;
-    dbo.lifo_reclaim = mdbx_lifo;
+    // LIFO reclaim with a 1 Mi-page (4 GiB) augment window: the damaged-GC workaround of 2026-10 (commits 1.1 s -> 0.2 s, growth 0.13 GB over 30 blocks).
+    dbo.rp_augment_limit = 1u << 20;
+    dbo.lifo_reclaim = node_defaults::kMdbxLifo;
     dbo.sync_every = mdbx_sync_every;
 #ifdef ZILK_BN254_MCL
     if (!silkworm::bn254_mcl::init()) {
