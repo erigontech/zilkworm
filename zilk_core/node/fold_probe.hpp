@@ -4,6 +4,7 @@
 // Hit counters on the off branches the flag fold (P6-P8) would delete: a branch is deleted only at 0 live hits.
 // VALID prints "offpath":{"<name>":[since the last line, since start]}, non-zero members only.
 // A reuse-fallback re-run (execute(..., nullptr)) counts its block twice: inflation only errs toward keeping a branch.
+// Totals are per process: they restart at 0 with the node, so sum the per-line deltas across restarts.
 
 #pragma once
 
@@ -11,7 +12,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <utility>
 
 namespace zilkworm::host::probe {
 
@@ -52,10 +55,15 @@ inline constexpr std::array<const char*, kCount> kName{"demote",    "root_full",
                                                        "fixed_path_off", "note_inline", "acct_fold_off", "acct_dels_off",
                                                        "late_sweep_off", "map3_off", "fed_off", "pass_ahead_off",
                                                        "job_gas_used", "rounds_lt3"};
-static_assert(kName[kCount - 1] != nullptr);  // one name per Id
+static_assert([] {
+    for (const char* n : kName)
+        if (n == nullptr) return false;
+    return true;
+}());  // one name per Id
 
 inline std::array<std::atomic<uint64_t>, kCount> g_hits{};
-inline std::array<std::atomic<uint64_t>, kCount> g_printed{};
+inline std::array<uint64_t, kCount> g_printed{};  // under g_print_mu
+inline std::mutex g_print_mu;  // two printers under --note-after-reply random; once per block, off the hot path
 
 inline void hit(Id id) noexcept { g_hits[id].fetch_add(1, std::memory_order_relaxed); }
 
@@ -64,10 +72,11 @@ inline uint64_t hits(Id id) noexcept { return g_hits[id].load(std::memory_order_
 //! ",\"offpath\":{...}" with the counts since the previous call; "" while every counter is 0.
 inline std::string json() {
     std::string s;
+    const std::lock_guard lk{g_print_mu};
     for (size_t i = 0; i < kCount; ++i) {
         const uint64_t cum = g_hits[i].load(std::memory_order_relaxed);
         if (cum == 0) continue;
-        const uint64_t prev = g_printed[i].exchange(cum, std::memory_order_relaxed);
+        const uint64_t prev = std::exchange(g_printed[i], cum);
         s += s.empty() ? ",\"offpath\":{\"" : ",\"";
         s += kName[i];
         s += "\":[" + std::to_string(cum >= prev ? cum - prev : 0) + "," + std::to_string(cum) + "]";
