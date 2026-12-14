@@ -751,7 +751,7 @@ class BlockPipeline {
     //! it with whatever head the database then has.
     void invalidate_shared_nodes() { shared_nodes_.invalidate(); }
 
-    //! Whether the targeted unwind is on (--cache-targeted-unwind): the engine
+    //! Whether the targeted unwind is on: the engine
     //! collects the undo records of the blocks it rolls back and hands them
     //! here, and the caches are brought back to the head the unwind leaves
     //! instead of dropped whole.

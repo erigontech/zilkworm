@@ -429,6 +429,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
     // as test hooks, so the booleans accept every spelling the old rigs and arm files used.
     {"--pool-fill-keep", "on,off", nullptr,
      "a pool round's flat-cache fills always survive commits that did not write them (on; poolfill on the VALID line)"},
+    {"--cache-targeted-unwind", "on,off", nullptr,
+     "an unwind always brings back the keys the rolled-back blocks' undo records name and drops nothing else "
+     "(on); a collection that gave up or a cache tagged off the old head still drops that cache whole"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -658,15 +661,6 @@ void usage() {
         "                         before (default off). Measured 2026-11-27 with\n"
         "                         the other hot-state flags on (below): +3.4 ms per\n"
         "                         payload median; off stays the default\n"
-        "  --cache-targeted-unwind <on|off>\n"
-        "                         an unwind or a reorg brings the keys the rolled-\n"
-        "                         back blocks' undo records name back to what the\n"
-        "                         database is restored to, and drops nothing else,\n"
-        "                         instead of dropping both caches whole. on (the\n"
-        "                         default); cache_targeted_unwind on the log says\n"
-        "                         what one did. Measured 2026-11-27 with the\n"
-        "                         flags above on: +3.4 ms per payload median; off\n"
-        "                         stays the default\n"
         "  --parallel-folds <n>   fold the storage tries of a block on <n> helper\n"
         "                         threads instead of one after another (default 8;\n"
         "                         0 = off); the state root, the write set and the witness\n"
@@ -1098,8 +1092,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool fold_warm = node_defaults::kFoldWarm;  // test hook: the node always warms a started fold's slots (fold P5a)
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
-    bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // --cache-targeted-unwind: an unwind restores the keys it names
-    bool cache_targeted_unwind_given = false;
+    bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // test hook: the node always unwinds targeted (fold P5b)
     bool pool_fill_keep = node_defaults::kPoolFillKeep;  // test hook: the node always keeps a pool round's fills (fold P5b)
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
@@ -1271,13 +1264,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
-        }
-        else if (a == "--cache-targeted-unwind") {
-            const std::string v = next("--cache-targeted-unwind");
-            if (v == "on") cache_targeted_unwind = true;
-            else if (v == "off") cache_targeted_unwind = false;
-            else { std::fprintf(stderr, "--cache-targeted-unwind: on or off\n"); return 2; }
-            cache_targeted_unwind_given = true;
         }
         else if (a == "--log-level") {
             const std::string v = next("--log-level");
@@ -1689,10 +1675,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     // Where --root-writes-only can act at all: a deferred, emitted witness.
     const bool rwo_live = witness_defer && emit_witness;
-    if (cache_targeted_unwind_given && cache_targeted_unwind && flat_cache_mb == 0 && node_cache_mb == 0) {
-        warn("--cache-targeted-unwind has no effect without --node-cache-mb or --flat-cache-mb, "
-             "the caches it spares");
-    }
     // The re-speculation needs the captures of every worker before the serial pass starts (it predicts with
     // the same comparisons the serial pass makes).
     const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0;
