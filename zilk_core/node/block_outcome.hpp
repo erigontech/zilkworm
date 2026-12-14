@@ -470,11 +470,11 @@ struct Outcome {
     //! Speculated transactions not yet run when the serial execution was
     //! released (0 = it waited for all of them).
     size_t spec_left{0};
-    //! The release cap asked for by --exec-start-cap-us(-choices) for this block; unset when neither is given.
-    //! Under --exec-start-cap random|adapt: the level drawn or learned instead.
+    //! The release cap asked for by --exec-start-cap-us for this block; unset when the flag is not given.
+    //! Under --exec-start-cap random|adapt|adapt-ab: the level drawn or learned instead.
     std::optional<uint32_t> exec_cap_us;
-    //! --exec-start-cap random|adapt: the arm (1 random, 2 adapt), the level's index (0..3) and the block's gas
-    //! bucket (0..7); unset under the fixed mode.
+    //! --exec-start-cap random|adapt|adapt-ab: the arm (0 adapt-ab's fixed arm, 1 random, 2 adapt), the level's
+    //! index (0..3) and the block's gas bucket (0..7); unset under the fixed mode.
     std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
