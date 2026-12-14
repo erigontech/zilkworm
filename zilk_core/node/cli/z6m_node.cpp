@@ -458,6 +458,10 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--spec-race-reexec-max-gas", "500000", nullptr,
      "from the record's 500000 gas up a transaction nobody has begun is waited for, and a capture being made "
      "with no limit but the safety cap"},
+    // Fold P8a (2026-12-14): the re-speculation's fold-on flags; each value is the record's. The Config members
+    // stay as test hooks, so the booleans accept every spelling the old rigs and arm files used.
+    {"--respec-threads", "#", nullptr,
+     "the re-speculation's threads are the record's 8, kept for life, each with a reader slot"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -778,8 +782,6 @@ void usage() {
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
         "                         Needs --reuse-speculation shadow or on and\n"
         "                         no --exec-start-cap-us\n"
-        "  --respec-threads <n>   threads for it (default 8), kept for life, each with a reader\n"
-        "                         slot\n"
         "  --respec-wait-us <n>   the serial pass waits for a second capture that a thread is\n"
         "                         making at most <n> us (default 1000), and 6 times that in all\n"
         "                         for a block, then executes the transaction itself; one that no\n"
@@ -1017,8 +1019,7 @@ int main(int argc, char** argv) {
     bool prefetch_skip_warmed = node_defaults::kPrefetchSkipWarmed;  // --prefetch-skip-warmed: the prefetch leaves out what the warming walked
     bool respec = node_defaults::kRespec;  // --respec: the node's default on (Config's is off)
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
-    unsigned respec_threads = node_defaults::kRespecThreads;
-    bool respec_threads_given = false;
+    constexpr unsigned respec_threads = node_defaults::kRespecThreads;  // the record's 8, kept for life
     unsigned respec_wait_us = node_defaults::kRespecWaitUs;
     bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
     bool respec_late_sweep_given = false;
@@ -1276,10 +1277,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "on") respec = true;
             else { std::fprintf(stderr, "--respec: on or off\n"); return 2; }
             respec_given = true;
-        }
-        else if (a == "--respec-threads") {
-            if (!num("--respec-threads", respec_threads, 0, kMaxThreads)) return 2;
-            respec_threads_given = true;
         }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
         else if (a == "--respec-late-sweep") {
@@ -1591,8 +1588,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0;
     if (respec_given && respec && reuse_mode == 0) {
         warn("--respec has no effect without --reuse-speculation shadow or on");
-    } else if (respec && respec_threads == 0 && respec_threads_given) {
-        warn("--respec has no effect with --respec-threads 0");
     } else if (respec_active) {
         if (spec_race && (respec_given || spec_race_given)) {
             warn("--spec-race releases the serial pass at the cap, so --respec plans on the captures that have "
@@ -1607,10 +1602,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         return 2;
     }
     if (!respec &&
-        (respec_threads_given || respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
+        (respec_wait_us != node_defaults::kRespecWaitUs || respec_rounds_given ||
          respec_late_sweep_given || map3_async_given ||
          fed_defer_given || respec_job_gas_given || sweep_in_wait_given)) {
-        warn("--respec-threads, --respec-wait-us, --respec-rounds, "
+        warn("--respec-wait-us, --respec-rounds, "
              "--respec-late-sweep, --map3-async, --fed-defer, --respec-job-gas "
              "and --sweep-in-wait "
              "have no effect without --respec on");
