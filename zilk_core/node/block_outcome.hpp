@@ -261,6 +261,9 @@ struct Outcome {
             //! The meter's own cost: laps marked, and what one mark costs (measured once,
             //! when the pipeline is made).
             uint32_t marks{0}, mark_ns{0};
+            //! Written-set shadow (SerialStats::Wset), us rounded down; "wset" on the line.
+            uint32_t wset_keys{0}, wset_elig{0}, wset_skip_ok{0}, wset_disagree{0}, wset_disagree_r{0};
+            uint32_t wset_elig_us{0}, wset_r_us{0}, wset_code_us{0}, wset_own_us{0};
             //! Why each re-execution happened (counters; the classes of M2): L a capture the
             //! pass had waited for that published late, gap1 the failed observation is the
             //! sender's nonce (a chain gap), R any other failed check. "none" (no capture) is

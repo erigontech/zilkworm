@@ -263,6 +263,17 @@ BlockPipeline::Outcome::Micros::Serial serial_figures(const silkworm::SerialStat
     f.nocap_top_n = std::min<uint32_t>(st.nocap_top_n, silkworm::SerialStats::kTopNocap);
     for (uint32_t i = 0; i < f.nocap_top_n; ++i) f.nocap_top[i] = st.nocap_top[i];
     for (unsigned i = 0; i < Id::kLaps; ++i) f.marks += st.phase[i].n;
+    const auto& w = st.wset;
+    f.wset_keys = w.keys;
+    auto n32 = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
+    f.wset_elig = n32(w.elig_est());
+    f.wset_skip_ok = n32(w.skip_ok_est());
+    f.wset_disagree = w.disagree;
+    f.wset_disagree_r = w.disagree_r;
+    f.wset_elig_us = us(w.elig_us_est());
+    f.wset_r_us = us(w.r_est());
+    f.wset_code_us = us(w.code_est());
+    f.wset_own_us = us(w.own_est());
     return f;
 }
 

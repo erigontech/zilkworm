@@ -104,6 +104,10 @@ struct TxCapture {
     std::vector<AccountRead> accounts;
     std::vector<SlotRead> slots;
     std::vector<evmc::address> codes;  //!< code reads, replayed so the witness keeps the bytecode
+    //! Reads not answered from the parent snapshot (an earlier run's write on the worker's state, or the respec map), as
+    //! ascending indices into accounts | slots | codes; wset_unknown: the worker lost track, treat every read so.
+    std::vector<uint32_t> wset_dirty;
+    bool wset_unknown{false};
     evmone::state::StateDiff diff;
     Receipt receipt;  //!< cumulative_gas_used is the serial pass's to set
     uint64_t gas_used{0};
@@ -139,6 +143,8 @@ struct TxCapture {
         accounts.clear();
         slots.clear();
         codes.clear();
+        wset_dirty.clear();
+        wset_unknown = false;
         diff = {};
         receipt = {};
         gas_used = 0;
@@ -299,6 +305,30 @@ struct alignas(64) SerialStats {
     //! Keys the checks asked the state for, by kind: the loops' iterations, a failing check's up to the observation that
     //! failed. A key the state already held cost no backend read (`first` counts those that did).
     uint32_t keys[BackendReads::kKinds]{};
+    //! Written-set shadow (replan-1214 4.1 step 0): a key is eligible iff its capture read the parent (not in
+    //! TxCapture::wset_dirty) and no applied tx < i (nor a block-start system call) wrote it. disagree (exact, every check)
+    //! = eligible yet its compare failed; *_r = second/third/pass-ahead checks; code = no compare. One check in `sample`
+    //! looks up every key (s_*) and times the eligible stretches (*_ns): elig, skip_ok and the us are scaled from those.
+    struct Wset {
+        uint32_t sample{8};
+        uint32_t keys{0}, disagree{0}, disagree_r{0};
+        uint32_t checks{0}, s_keys{0}, s_elig{0}, skip_ok{0}, s_disagree{0}, edges{0}, applies{0}, s_applies{0}, s_post{0};
+        uint64_t elig_ns{0}, r_ns{0}, code_ns{0}, pre_ns{0}, note_ns{0}, clk_ns{0}, clear_ns{0};
+        static uint64_t scale(uint64_t v, uint64_t all, uint64_t sampled) noexcept {
+            return sampled != 0 ? v * all / sampled : 0;
+        }
+        uint64_t elig_est() const noexcept { return scale(s_elig, keys, s_keys); }
+        uint64_t skip_ok_est() const noexcept { return scale(skip_ok, keys, s_keys); }
+        uint64_t elig_us_est() const noexcept { return scale(elig_ns, keys, s_keys); }
+        uint64_t r_est() const noexcept { return scale(r_ns, keys, s_keys); }
+        uint64_t code_est() const noexcept { return scale(code_ns, keys, s_keys); }
+        //! lookups (sampled checks' own + their pricing post-pass) + clock reads + set updates + clear
+        uint64_t own_est() const noexcept { return 2 * pre_ns + clk_ns + scale(note_ns, applies, s_applies) + clear_ns; }
+        uint32_t first_tx{UINT32_MAX};  //!< the first disagreement: tx index, 'A'/'S', address, slot key
+        char first_kind{0};
+        evmc::address first_addr{};
+        evmc::bytes32 first_key{};
+    } wset;
     //! The backend's counters, if the owner of the state can give them: sampled at the edge of every lap.
     BackendReads (*probe)(const void* ctx) noexcept = nullptr;
     const void* probe_ctx{nullptr};

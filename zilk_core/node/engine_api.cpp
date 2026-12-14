@@ -170,6 +170,16 @@ namespace {
 
 }  // namespace
 
+std::string wset_json(const BlockPipeline::Outcome& out) {
+    const auto& s = out.us.ser;
+    if (s.wset_keys == 0) return {};
+    return ",\"wset\":{\"keys\":" + std::to_string(s.wset_keys) + ",\"elig\":" + std::to_string(s.wset_elig) +
+           ",\"skip_ok\":" + std::to_string(s.wset_skip_ok) + ",\"disagree\":" + std::to_string(s.wset_disagree) +
+           ",\"disagree_r\":" + std::to_string(s.wset_disagree_r) + ",\"elig_us\":" + std::to_string(s.wset_elig_us) +
+           ",\"r_us\":" + std::to_string(s.wset_r_us) + ",\"code_us\":" + std::to_string(s.wset_code_us) +
+           ",\"own_us\":" + std::to_string(s.wset_own_us) + "}";
+}
+
 std::string serial_parts_json(const BlockPipeline::Outcome& out) {
     const auto& s = out.us.ser;
     std::string j;
@@ -1286,6 +1296,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // verify false negatives, state and GiB; "" with the flag off
                                 pipe_.absent_json() +
                                 probe::json() +
+                                wset_json(job.out) +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and

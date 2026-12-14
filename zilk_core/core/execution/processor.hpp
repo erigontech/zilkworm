@@ -18,6 +18,7 @@
 #include <optional>
 #include <zilk_core/core/execution/defer.hpp>
 #include <zilk_core/core/execution/tx_capture.hpp>
+#include <zilk_core/core/execution/written_set.hpp>
 #endif
 #include <zilk_core/core/protocol/rule_set.hpp>
 #include <zilk_core/core/protocol/validation.hpp>
@@ -108,6 +109,11 @@ class ExecutionProcessor {
     //! The next execute_transaction records its observations and results into
     //! `c` (speculative workers). Cleared after one transaction.
     void set_capture(TxCapture* c) noexcept { capture_ = c; }
+    //! The state was reset to the parent: forget what earlier applies wrote (RespecWorker).
+    void wset_reset() noexcept {
+        written_.clear();
+        wset_ok_ = true;
+    }
 
     //! Captures from the speculative pass, consulted by execute_block.
     void set_reuse(ReuseTable* t) noexcept { reuse_ = t; }
@@ -184,6 +190,10 @@ class ExecutionProcessor {
     //! absent ones too, slots, code, and the observations of balances and
     //! nonces), else the first key only one of them read: a witness gap.
     static std::string compare_reads(const TxCapture& real, const TxCapture& spec);
+    //! Marks the capture's reads that this state's earlier applies wrote (TxCapture::wset_dirty).
+    void wset_mark_dirty(TxCapture& cap) const noexcept;
+    //! Notes the block's first written-set disagreement (SerialStats::Wset).
+    void wset_first(SerialStats::Wset& w, char kind, const evmc::address& a, const evmc::bytes32& k = {}) const noexcept;
 
 #endif
 
@@ -208,6 +218,10 @@ class ExecutionProcessor {
     AppliedObserver* applied_{nullptr};
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
     bool applied_from_capture_{false};  //!< the diff being applied is a capture's, not an execution's (AppliedObserver)
+    WrittenSet written_;              //!< the serial pass's writes so far (SerialStats::Wset)
+    bool wset_round_{false};          //!< the check in hand is not a first capture's
+    bool wset_track_{true};           //!< written_ follows every apply (workers always; the serial pass with a table)
+    bool wset_ok_{true};              //!< ...and has missed none
     bool time_evm_{false};      //!< the next execute_transaction times transition() into evm_ns_
     uint64_t evm_ns_{0};
     DeferredJobs* deferred_{nullptr};

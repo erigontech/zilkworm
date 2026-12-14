@@ -568,6 +568,7 @@ Captures speculate(const MemBackend& backend, const Scenario& sc, const Block& b
 
 std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool publish = true) {
     auto table = std::make_unique<ReuseTable>(caps.size(), mode);
+    table->ser.wset.sample = 1;  // every check looks up every key: the shadow's counts are exact
     for (size_t i = 0; i < caps.size(); ++i) {
         if (!caps[i]) continue;
         table->slot(i) = *caps[i];
@@ -715,6 +716,7 @@ struct Pass {
                                    // from the table's build and published by a thread during the pass, so the
                                    // sweep kept going really has revisits -- it stands on each until it comes
     bool job_gas_used{false};
+    uint32_t wset_sample{1};  // the written-set shadow's sampling (the node's is 8)
 };
 
 //! The result of a block whose every transaction ran (what is left to fail is the sealing of an
@@ -813,6 +815,17 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
     at_most("account keys", s.keys[BackendReads::kAccount], accounts);
     at_most("slot keys", s.keys[BackendReads::kSlot], slots);
     at_most("code keys", s.keys[BackendReads::kCode], codes);
+    // The written-set shadow sees every key the loops ask for; an eligible key held or disagreed.
+    const SerialStats::Wset& w = s.wset;
+    expect("wset keys", w.keys, uint64_t{s.keys[BackendReads::kAccount]} + s.keys[BackendReads::kSlot] + s.keys[BackendReads::kCode]);
+    expect("wset sampled eligible", w.s_elig, uint64_t{w.skip_ok} + w.s_disagree);
+    if (w.sample == 1) expect("wset sampled keys", w.s_keys, w.keys);
+    at_most("wset round disagreements", w.disagree_r, w.disagree);
+    if (!pass.tamper && w.disagree != 0) {
+        out.add("meter: wset disagreements " + std::to_string(w.disagree) + " (" + std::to_string(w.disagree_r) +
+                " not first captures), the first at tx " + std::to_string(w.first_tx) + " " + w.first_kind + " " +
+                hex(w.first_addr) + (w.first_kind == 'S' ? " key " + hex(w.first_key) : std::string{}));
+    }
     if (st.conflict == 0 && !r2) {
         expect("account keys, no check failed", s.keys[BackendReads::kAccount], accounts);
         expect("slot keys, no check failed", s.keys[BackendReads::kSlot], slots);
@@ -911,6 +924,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         // pass withholds a scattered subset, for a thread to publish beside the pass.
         const bool hold_late = passes[p].late_hold;
         const auto table = table_of(caps, passes[p].mode, !hold_late);
+        table->ser.wset.sample = passes[p].wset_sample;
         std::vector<size_t> late_held;  // the first captures a thread publishes during the pass (Pass::late_hold)
         if (hold_late) {
             for (size_t i = 0; i < caps.size(); ++i) {
@@ -2351,6 +2365,141 @@ TEST_CASE("Reuse: a check that fails in its slot loop charges the loops it went 
     CHECK(s[SerialStats::kSlot].first[BackendReads::kSlot] == s[SerialStats::kSlot].first_total());  // the slot loop read slots
     CHECK(s[SerialStats::kSlot].first[BackendReads::kSlot] >= 1);  // slot 1, first asked for by tx0's check
     CHECK(s[SerialStats::kCode].first[BackendReads::kCode] == 1);  // the counter's code, replayed by tx0's check
+    // Written-set shadow: tx1's failing slot was written by tx0, so the rule would not have skipped it.
+    CHECK(s.wset.disagree == 0);
+    CHECK(s.wset.s_elig == s.wset.skip_ok);
+    CHECK(s.wset.s_elig < s.wset.keys);
+}
+
+TEST_CASE("Reuse: the written-set shadow counts an unwritten key whose compare fails", "[execution][reuse][directed][meter]") {
+    const Scenario sc = slot_conflict_case();
+    // tx0's capture claims slot 1 was 7: nothing wrote it, so the rule would skip a compare that fails.
+    const Verdict v = check(sc, Pass{.tamper = [](Captures& caps) {
+                                         for (auto& r : caps[0]->slots)
+                                             if (r.key == word(1)) r.value = word(7);
+                                     },
+                                     .keep_captures = true});
+    REQUIRE_FALSE(v.skipped);
+    CHECK(v.stats.conflict == 2);
+    CHECK(v.ser.wset.disagree == 1);
+    CHECK(v.ser.wset.disagree_r == 0);
+    CHECK(v.ser.wset.s_elig == v.ser.wset.skip_ok + 1);
+}
+
+TEST_CASE("Reuse: the written-set shadow's disagreement count is exact on unsampled checks", "[execution][reuse][directed][meter]") {
+    const Scenario sc = slot_conflict_case();
+    // tx1's capture claims its sender's nonce was 77: nothing wrote that account, and its check (the second) is unsampled.
+    const Verdict v = check(sc, Pass{.tamper = [](Captures& caps) {
+                                         for (auto& r : caps[1]->accounts)
+                                             if (r.addr == addr_of(30) && r.value) r.value->nonce = 77;
+                                     },
+                                     .wset_sample = 2});
+    REQUIRE_FALSE(v.skipped);
+    CHECK(v.ser.wset.disagree == 1);
+    CHECK(v.ser.wset.s_disagree == 0);
+    CHECK(v.ser.wset.first_tx == 1);
+    CHECK(v.ser.wset.first_kind == 'A');
+}
+
+//! tx0 sets the gate's slot 0; tx1 writes slot 1 only while slot 0 is 0; tx2 copies slot 1 to slot 2.
+Scenario gate_case(size_t tx2_worker) {
+    Scenario sc;
+    sc.name = "written-set rule: a worker predecessor's write";
+    const address gate = addr_of(10);
+    sc.parent[addr_of(1)] = eoa(rich());
+    sc.parent[addr_of(30)] = eoa(rich());
+    sc.parent[addr_of(31)] = eoa(rich());
+    sc.parent[sc.coinbase] = eoa(1'000'000);
+    Asm a;
+    const auto set = a.label(), read = a.label();
+    a.op(CALLDATASIZE).jumpi(set).op(CALLVALUE).jumpi(read);
+    const auto done = a.label();
+    a.push(0).op(SLOAD).jumpi(done).push(1).push(1).op(SSTORE).op(STOP);  // slot1 = 1 while slot0 == 0
+    a.place(done).op(STOP);
+    a.place(set).push(1).push(0).op(SSTORE).op(STOP);           // slot0 = 1
+    a.place(read).push(1).op(SLOAD).push(2).op(SSTORE).op(STOP);  // slot2 = slot1
+    sc.parent[gate] = contract(a.build());
+    sc.add({.from = addr_of(1), .to = gate, .data = bytes_of({1}), .worker = 0});
+    sc.add({.from = addr_of(30), .to = gate, .worker = 1});
+    sc.add({.from = addr_of(31), .to = gate, .value = 1, .worker = tx2_worker});
+    return sc;
+}
+
+//! A worker's state persists: tx2's capture read slot 1 as tx1's capture (same worker) wrote it. tx1's capture fails (tx0
+//! set the gate) and its real run leaves slot 1 alone, so no applied tx wrote it: only wset_dirty keeps the rule right.
+TEST_CASE("Reuse: the written-set rule skips no read a worker predecessor answered", "[execution][reuse][directed][meter]") {
+    const Verdict v = check(gate_case(1), Pass{.keep_captures = true});
+    REQUIRE_FALSE(v.skipped);
+    CHECK(v.problems.empty());
+    CHECK(v.stats.conflict == 2);
+    CHECK(v.ser.wset.disagree == 0);
+    REQUIRE(v.caps[2].has_value());
+    const TxCapture& c2 = *v.caps[2];
+    const auto at = std::find_if(c2.slots.begin(), c2.slots.end(), [](const auto& r) { return r.key == word(1); });
+    REQUIRE(at != c2.slots.end());
+    const auto idx = static_cast<uint32_t>(c2.accounts.size() + static_cast<size_t>(at - c2.slots.begin()));
+    CHECK(std::binary_search(c2.wset_dirty.begin(), c2.wset_dirty.end(), idx));
+    CHECK(v.caps[0]->wset_dirty.empty());  // the first run on a fresh state reads the parent only
+}
+
+//! The pass-ahead walker runs tx2 over the map, which holds tx1's first capture's slot 1 = 1; the pass's tx1 writes no slot 1.
+//! The ahead capture's read is the map's (wset_dirty), so its failing compare is not one the rule would have skipped.
+TEST_CASE("Reuse: the written-set rule skips no read the respec map answered (pass-ahead)", "[execution][reuse][directed][meter][pa]") {
+    const Scenario sc = gate_case(2);
+    const MemBackend backend{sc.parent};
+    const auto rules = silkworm::protocol::rule_set_factory(silkworm::kMainnetConfig);
+    REQUIRE(rules != nullptr);
+    Run plain = run_block(backend, make_block(sc, Seal{}), *rules, nullptr);
+    REQUIRE(ran_every_transaction(plain.err));
+    const Block block = make_block(sc, seal_of(plain.receipts));
+    const Captures caps = speculate(backend, sc, block, *rules);
+    const auto table = table_of(caps, Mode::kApply);
+    silkworm::RespecRun run{*table, block, /*round3=*/false, /*late=*/false, /*map3_async=*/false, false};
+    run.plan();
+    table->enable_ahead();
+    {
+        RespecWorker worker{block, silkworm::kMainnetConfig, backend, run.map(), {}};
+        REQUIRE(table->claim_ahead(2));
+        TxCapture& cap = table->slot_ahead(2);
+        const bool made = worker.run(2, block.transactions[2], cap);
+        REQUIRE(made);
+        CHECK_FALSE(cap.wset_dirty.empty());
+        REQUIRE(table->publish_ahead(2, made));
+    }
+    run.finish();
+    Run got = run_block(backend, block, *rules, table.get());
+    CHECK(got.err == ValidationResult::kOk);
+    CHECK(table->ahead.failed == 1);  // the map's slot 1 was not the pass's
+    CHECK(table->ser.wset.disagree == 0);
+    CHECK(table->ser.wset.keys > 0);
+}
+
+TEST_CASE("WrittenSet: accounts, slots and wiped storage", "[execution][reuse]") {
+    silkworm::WrittenSet ws;
+    const address a = addr_of(1), b = addr_of(2), c = addr_of(3);
+    CHECK_FALSE(ws.account(a));
+    evmone::state::StateDiff d;
+    d.modified_accounts.push_back({.addr = a, .modified_storage = {{word(1), word(2)}}});
+    d.deleted_accounts.push_back(b);
+    ws.note(d);
+    CHECK(ws.account(a));
+    CHECK(ws.slot(a, word(1)));
+    CHECK_FALSE(ws.slot(a, word(2)));
+    CHECK(ws.account(b));
+    CHECK(ws.slot(b, word(9)));  // deleted: every slot is gone
+    CHECK_FALSE(ws.account(c));
+    auto many = [](uint32_t i) {
+        address x{};
+        std::memcpy(x.bytes + 8, &i, sizeof i);
+        return x;
+    };
+    for (uint32_t i = 0; i < 10'000; ++i) ws.note_account(many(i));  // grows
+    CHECK(ws.account(many(9'999)));
+    CHECK_FALSE(ws.account(many(10'000)));
+    CHECK(ws.slot(a, word(1)));
+    ws.clear();
+    CHECK_FALSE(ws.account(a));
+    CHECK_FALSE(ws.slot(b, word(9)));
 }
 
 // ---- directed case: a refused check's probes leave nothing behind -------------
