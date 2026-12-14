@@ -494,7 +494,7 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
     const unsigned early = cfg.early_storage_fold ? cfg.early_fold_threads : 0u;
     // --nocap-ahead: a thread that has walked keeps its reader slot for life (the txn ends, the slot stays its own).
     // Its threads take what the others leave; with none left the flag does nothing, and says so once.
-    if ((cfg.nocap_ahead || cfg.nocap_ahead_random) && cfg.nocap_ahead_threads > 0) {
+    if (cfg.nocap_ahead && cfg.nocap_ahead_threads > 0) {
         const unsigned used = pool + cfg.pool_prewarm_threads + asked_respec + early;
         const unsigned asked = cfg.nocap_ahead_threads;
         cfg.nocap_ahead_threads = std::min(asked, room > used ? room - used : 0u);
@@ -686,7 +686,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         const unsigned t = cfg_.respec_threads;
         respec_pool_ = std::make_unique<ThreadPool>(t);
     }
-    if ((cfg_.nocap_ahead || cfg_.nocap_ahead_random) && cfg_.nocap_ahead_threads > 0) {
+    if (cfg_.nocap_ahead && cfg_.nocap_ahead_threads > 0) {
         nocap_ahead_ = std::make_unique<NocapAhead>(cfg_.nocap_ahead_threads, cfg_.engine_cpu);
     }
     // Made here: threads made by the engine thread inherit its one-CPU pin.

@@ -769,9 +769,8 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         if (const auto& snd = block.transactions[i].sender()) plan.add(i, *snd, block.transactions[i].gas_limit);
     }
     plan.seal();
-    const bool warm_chains = cfg.chain_warm || (cfg.chain_warm_random && chain_warm_arm(block.header.number));
-    if (cfg.chain_warm || cfg.chain_warm_random) out.chain_warm_arm = warm_chains;
-    if (warm_chains) {
+    if (cfg.chain_warm) {
+        out.chain_warm_arm = true;
         chain_warm_jobs = chain_warm_plan(plan, block.transactions, cfg.chain_warm_min_gas, cfg.chain_warm_chain_gas);
     }
     // The first `claimers` tasks claim chains (the pool starts the tasks in order, so these are the threads awake
@@ -918,9 +917,8 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
 // capture publishes late are still predicted and queued.
 void SpecPass::arm_nocap() {
     if (nocap == nullptr || !reuse_table) return;
-    const bool on = cfg.nocap_ahead || (cfg.nocap_ahead_random && nocap_ahead_arm(block.header.number));
-    out.nocap_ahead_arm = on;
-    if (!on) return;
+    out.nocap_ahead_arm = cfg.nocap_ahead;
+    if (!cfg.nocap_ahead) return;
     nocap->arm({&db, &block, cfg.chain, flat_reader, read_memo, anc_set, overlay != nullptr, cfg.nocap_ahead_min_gas,
                 &*reuse_table, cfg.nocap_ahead_wide_at});
     const uint32_t hold_us = cfg.test_hooks != nullptr ? cfg.test_hooks->nocap_ahead_hold_us : 0;

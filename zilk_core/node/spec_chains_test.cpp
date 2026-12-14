@@ -875,10 +875,8 @@ struct RigOptions {
     bool pass_ahead_random{false};   //!< Config::pass_ahead_random
     uint64_t base_gas_limit{0};      //!< block 1's gas limit (0: base_header's 30,000,000)
     bool chain_warm{false};          //!< Config::chain_warm
-    bool chain_warm_random{false};   //!< Config::chain_warm_random
     bool warm_reads_late{false};     //!< Config::warm_reads_late
     bool nocap_ahead{false};         //!< Config::nocap_ahead (min gas 100,000)
-    bool nocap_ahead_random{false};  //!< Config::nocap_ahead_random
     uint32_t nocap_ahead_wide_at{32};  //!< Config::nocap_ahead_wide_at
     uint64_t chain_warm_min_gas{50'000}, chain_warm_chain_gas{200'000};  //!< test-sized thresholds
     size_t flat_cache_bytes{0};      //!< Config::flat_cache_bytes (0: off)
@@ -938,12 +936,10 @@ struct Rig {
         pc.pass_ahead = o.pass_ahead;
         pc.pass_ahead_random = o.pass_ahead_random;
         pc.nocap_ahead = o.nocap_ahead;
-        pc.nocap_ahead_random = o.nocap_ahead_random;
         pc.nocap_ahead_threads = 4;
         pc.nocap_ahead_min_gas = 100'000;
         pc.nocap_ahead_wide_at = o.nocap_ahead_wide_at;
         pc.chain_warm = o.chain_warm;
-        pc.chain_warm_random = o.chain_warm_random;
         pc.warm_reads_late = o.warm_reads_late;
         pc.chain_warm_min_gas = o.chain_warm_min_gas;
         pc.chain_warm_chain_gas = o.chain_warm_chain_gas;
@@ -2304,7 +2300,6 @@ TEST_CASE("sweep_in_wait_arm: its own coin -- about half the blocks, independent
         {"late_sweep", late_sweep_arm},
         {"map3_async", map3_async_arm},
         {"fed_defer", fed_defer_arm},
-        {"nocap_ahead", nocap_ahead_arm},
     };
     for (const auto& o : others) {
         uint64_t agree = 0;
@@ -2708,7 +2703,7 @@ TEST_CASE("BlockPipeline: --spec-race-serial: a worker that throws mid-chain whi
     }
 }
 
-TEST_CASE("chain_warm_plan: later txs of heavy chains only, claimable and left out alike; the arm is even and its own",
+TEST_CASE("chain_warm_plan: later txs of heavy chains only, claimable and left out alike",
           "[node][spec][warm]") {
     std::vector<silkworm::Transaction> txs;
     auto add = [&](uint64_t from, uint64_t gas) { txs.push_back(make_tx(acct(from), 0, acct(1), 1, gas)); };
@@ -2730,19 +2725,6 @@ TEST_CASE("chain_warm_plan: later txs of heavy chains only, claimable and left o
     CHECK(chain_warm_plan(*left, txs, 1'000'000, 4'000'000) == std::vector<size_t>{14, 1, 2, 11});
     CHECK(chain_warm_plan(*left, txs, 0, 0) == std::vector<size_t>{14, 4, 5, 1, 2, 8, 9, 11});
     CHECK(chain_warm_plan(*left, txs, 2'000'001, 0) == std::vector<size_t>{11});  // only V's 20M later tx
-    // the arm: even, by the number alone, independent of the late sweep's
-    constexpr size_t kBlocks = 10'000;
-    size_t cell[2][2] = {};
-    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
-        CHECK(chain_warm_arm(n) == chain_warm_arm(n));
-        ++cell[late_sweep_arm(n) ? 1 : 0][chain_warm_arm(n) ? 1 : 0];
-    }
-    for (const auto& row : cell) {
-        for (const size_t k : row) {
-            CHECK(k > kBlocks / 4 * 95 / 100);
-            CHECK(k < kBlocks / 4 * 105 / 100);
-        }
-    }
 }
 
 namespace {
@@ -2799,9 +2781,6 @@ TEST_CASE("BlockPipeline: --chain-warm runs a heavy chain's later txs warm-only:
     RigOptions on = base;
     on.chain_warm = true;
     rigs.add("warm_on", on);
-    RigOptions rnd = base;
-    rnd.chain_warm_random = true;
-    rigs.add("warm_random", rnd);
     const evmc::address X = acct(1100), A = acct(1101), B = acct(1102);
     const evmc::address contract = silkworm::create_address(X, 0);
     rigs.universe = {X, A, B, acct(7), contract};
@@ -2830,7 +2809,6 @@ TEST_CASE("BlockPipeline: --chain-warm runs a heavy chain's later txs warm-only:
         return s;
     };
     uint64_t nonce = 1;
-    size_t random_on = 0, random_off = 0;
     for (int round = 0; round < 6; ++round) {
         const auto s1 = static_cast<uint8_t>(1 + 2 * round), s2 = static_cast<uint8_t>(2 + 2 * round);
         const uint64_t fresh = 9700 + static_cast<uint64_t>(round) * 10;
@@ -2883,15 +2861,12 @@ TEST_CASE("BlockPipeline: --chain-warm runs a heavy chain's later txs warm-only:
             CHECK(rigs.rigs[k]->header(number) == rigs.rigs[0]->header(number));
             CHECK(bal_of(*rigs.rigs[k], number) == bal_of(*rigs.rigs[0], number));
         }
-        const bool arm = chain_warm_arm(number);
-        ++(arm ? random_on : random_off);
         CHECK_FALSE(outs[0].chain_warm_arm.has_value());
         CHECK(outs[0].us.chain_warm_txs == 0);
         CHECK(outs[1].chain_warm_arm == std::optional<bool>{true});
-        CHECK(outs[2].chain_warm_arm == std::optional<bool>{arm});
         for (size_t k = 1; k < outs.size(); ++k) {
             INFO("rig " << k);
-            const bool warm = k == 1 || arm;
+            const bool warm = k == 1;
             const auto& p = *rigs.rigs[k]->probe;
             CHECK(outs[k].us.chain_warm_txs == (warm ? 3u : 0u));
             if (warm) CHECK(outs[k].us.chain_warm_reads > 0);
@@ -2904,8 +2879,6 @@ TEST_CASE("BlockPipeline: --chain-warm runs a heavy chain's later txs warm-only:
             CHECK(p.warm_late.load() == 0);
         }
     }
-    CHECK(random_on > 0);
-    CHECK(random_off > 0);
     INFO(checked.load() << " cache entries checked");
     CHECK(checked.load() > 0);
     CHECK(bad.load() == 0);
@@ -3517,48 +3490,6 @@ TEST_CASE("BlockPipeline: --nocap-ahead: a transaction the pass runs with no cap
         CHECK(outs[2].reuse_applied == outs[1].reuse_applied);
         CHECK(outs[2].us.spec_exec_missing == outs[1].us.spec_exec_missing);
     }
-}
-
-TEST_CASE("BlockPipeline: --nocap-ahead random: the arm is the block number's draw; a block answered INVALID with a walk "
-          "in flight leaves no job running, and the next block is the control's",
-          "[node][spec][pipeline][race][nocap-ahead]") {
-    FanRig f;
-    RigOptions rnd{.workers = 4, .reuse = 2, .race = true, .race_reexec_max_gas = 1'000'000, .exec_start_cap_us = 1000,
-                   .race_serial = true};
-    RigOptions always = rnd;
-    always.nocap_ahead = true;
-    rnd.nocap_ahead_random = true;
-    f.rigs.add("control", {.workers = 4, .reuse = 2});
-    f.rigs.add("random", rnd);
-    f.rigs.add("on", always);
-    f.deploy();
-    for (auto& r : f.rigs.rigs) {
-        r->probe->slow_at.store(0);
-        r->probe->slow_us.store(20'000);
-    }
-    f.rigs.rigs[2]->hooks.nocap_ahead_hold_us = 20'000;  // its walks finish
-    unsigned on = 0, off = 0;
-    for (size_t blk = 0; blk < 12; ++blk) {
-        if (blk == 5) {  // wrong root: answered INVALID after the pass, nothing kept
-            silkworm::Transaction call = make_tx(f.senders[2], f.nonces[2], f.fan, 100, FanRig::kFanGas);
-            call.set_data(Bytes{0x01});
-            std::vector<silkworm::Transaction> bad{call};
-            for (size_t s = 3; s < 6; ++s) bad.push_back(make_tx(f.senders[s], f.nonces[s], acct(9800 + s)));
-            const uint64_t jobs0 = f.rigs.rigs[2]->pipe->nocap_ahead_jobs_for_test();
-            for (const auto& o : f.rigs.run_wrong(bad)) CHECK(o.status == Status::kInvalid);
-            CHECK(f.rigs.rigs[2]->pipe->nocap_ahead_jobs_for_test() - jobs0 == FanRig::kJobs);  // the walk ran, once
-            CHECK(f.rigs.rigs[0]->pipe->nocap_ahead_jobs_for_test() == 0);
-        }
-        const auto outs = f.fan_block();
-        REQUIRE(outs[1].nocap_ahead_arm.has_value());
-        CHECK(*outs[1].nocap_ahead_arm == nocap_ahead_arm(f.rigs.number));
-        ++(*outs[1].nocap_ahead_arm ? on : off);
-        if (!*outs[1].nocap_ahead_arm) CHECK(outs[1].us.nocap_ahead_txs == 0);
-        CHECK(outs[1].us.nocap_ahead_jobs <= FanRig::kJobs);
-        CHECK(outs[2].us.nocap_ahead_jobs == FanRig::kJobs);
-    }
-    CHECK(on > 0);
-    CHECK(off > 0);
 }
 
 TEST_CASE("BlockPipeline: --nocap-ahead: a walk reads the pre-block state, the pass what an earlier transaction of the "

@@ -401,6 +401,17 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--warm-record-halflife", "#", nullptr, "the score half-life is the record's 300 blocks"},
     {"--warm-record-snapshot-s", "#", nullptr, "the record is snapshotted every 600 s idle and at a clean stop"},
     {"--warm-record-ahead-max", "#", nullptr, "a record taken up to the record's 1536 blocks ahead is used"},
+    {"--nocap-ahead", "on,off,random", nullptr,
+     "a transaction the serial pass runs with no capture is always walked ahead: 16 threads, wide at 32 queued "
+     "calls, gas floor 1M (the record's; 12-13: A -0.86, B -12.5%)"},
+    {"--nocap-ahead-threads", "#", nullptr, "its threads are the record's 16"},
+    {"--nocap-ahead-wide-at", "#", nullptr, "it goes wide at the record's 32 queued calls"},
+    {"--nocap-ahead-min-gas", "#", nullptr, "the gas floor is the record's 1000000"},
+    {"--chain-warm", "on,off,random", nullptr,
+     "each later tx of a heavy chain always runs warm-only on an idle worker: later txs >= 1M gas, the chain's "
+     "sum >= 8M (the record's; WIN -3.4% mean on node A)"},
+    {"--chain-warm-min-gas", "#", nullptr, "the chain's gas floor is the record's 1000000"},
+    {"--chain-warm-chain-gas", "#", nullptr, "the chain's gas sum is the record's 8000000"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -983,32 +994,6 @@ void usage() {
         "                         one readahead (no copy; a value in one page, no call).\n"
         "                         Default on; random per block, VALID line code_ra 0/1,\n"
         "                         us.parts code_ra_n/code_ra_pages\n"
-        "  --chain-warm <on|off|random>\n"
-        "                         each later transaction of a heavy sender chain also runs\n"
-        "                         warm-only on an idle speculative worker: pre-block state,\n"
-        "                         the sender's nonce set to the transaction's, its balance\n"
-        "                         raised to the max cost if short; no capture, only cache\n"
-        "                         fills read from the database. Default on; random per\n"
-        "                         block, VALID line chain_warm 0/1, us.parts chain_warm_txs/\n"
-        "                         chain_warm_reads/chain_warm_us\n"
-        "  --nocap-ahead <on|off|random>\n"
-        "                         a transaction with no capture is walked ahead of the serial\n"
-        "                         pass: each call frame a job on its own thread, on the\n"
-        "                         pre-block state, a nested state-changing call answered\n"
-        "                         success and queued. Started at the pass's start for the 4\n"
-        "                         heaviest still unpublished, else when the pass reaches\n"
-        "                         one. Cache fills only. Default on; random per block,\n"
-        "                         VALID line nocap_ahead 0/1, us.parts nocap_ahead_txs/early/\n"
-        "                         wide/cut/jobs/drop/reads/us/cpu_us/stop_us\n"
-        "  --nocap-ahead-threads <n>\n"
-        "                         its threads (default 16; nice 19, off --engine-cpu)\n"
-        "  --nocap-ahead-wide-at <n>\n"
-        "                         one shared thread runs a walk until it has queued n calls\n"
-        "                         (a loop of calls), then all do; a walk still narrow\n"
-        "                         after 16 frames is dropped. 0: wide from the start\n"
-        "                         (default 32)\n"
-        "  --nocap-ahead-min-gas <n>\n"
-        "                         only a transaction that declares >= n gas (default 1000000)\n"
         "  --precompile-cache <on|off|random>\n"
         "                         a precompile call priced >= --precompile-cache-min-gas is\n"
         "                         answered from a process-wide cache keyed by its exact input\n"
@@ -1017,11 +1002,6 @@ void usage() {
         "                         pcache_hits/hit_gas/stores (the block's share)\n"
         "  --precompile-cache-min-gas <n>\n"
         "                         its price floor, n >= 1 (default 50000)\n"
-        "  --chain-warm-min-gas <n>\n"
-        "                         a chain qualifies when each later tx declares >= n gas\n"
-        "                         (default 1000000)\n"
-        "  --chain-warm-chain-gas <n>\n"
-        "                         ...and its gas limits sum >= n (default 8000000)\n"
         "  --absent-filter <off|on|verify>\n"
         "                         a bloom filter over the store's flat keys: a\n"
         "                         flat-cache miss it answers absent skips the mdbx\n"
@@ -1183,12 +1163,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool scout_miss_budget_random = false;
     bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
-    bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
-    bool nocap_ahead = node_defaults::kNocapAhead, nocap_ahead_random = false;  // --nocap-ahead
-    uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
+    bool chain_warm = node_defaults::kChainWarm;  // test hook: the node always warms chains (fold P5a)
+    bool nocap_ahead = node_defaults::kNocapAhead;  // test hook: the node always walks ahead (fold P5a)
     bool precompile_cache = node_defaults::kPrecompileCache, precompile_cache_random = false;  // --precompile-cache
     uint64_t precompile_cache_min_gas = 50'000;
-    uint64_t chain_warm_min_gas = 1'000'000, chain_warm_chain_gas = 8'000'000;
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
     std::string warm_record;  // --warm-record <dir>; empty = off
     bool txpool_on = true;
@@ -1401,28 +1379,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             code_readahead = *k == Knob::On;
             code_readahead_random = *k == Knob::Random;
         }
-        else if (a == "--chain-warm") {
-            const auto k = parse_knob(next("--chain-warm"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--chain-warm: on, off or random\n"); return 2; }
-            chain_warm = *k == Knob::On;
-            chain_warm_random = *k == Knob::Random;
-            chain_warm_given = true;
-        }
-        else if (a == "--nocap-ahead") {
-            const auto k = parse_knob(next("--nocap-ahead"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--nocap-ahead: on, off or random\n"); return 2; }
-            nocap_ahead = *k == Knob::On;
-            nocap_ahead_random = *k == Knob::Random;
-        }
-        else if (a == "--nocap-ahead-threads") {
-            if (!num("--nocap-ahead-threads", nocap_ahead_threads, 1, 256)) return 2;
-        }
-        else if (a == "--nocap-ahead-wide-at") {
-            if (!num("--nocap-ahead-wide-at", nocap_ahead_wide_at, 0, 1'000'000)) return 2;
-        }
-        else if (a == "--nocap-ahead-min-gas") {
-            if (!num("--nocap-ahead-min-gas", nocap_ahead_min_gas, 0, kAnyValue)) return 2;
-        }
         else if (a == "--precompile-cache") {
             const auto k = parse_knob(next("--precompile-cache"), /*allow_random=*/true);
             if (!k) { std::fprintf(stderr, "--precompile-cache: on, off or random\n"); return 2; }
@@ -1431,12 +1387,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--precompile-cache-min-gas") {
             if (!num("--precompile-cache-min-gas", precompile_cache_min_gas, 1, kAnyValue)) return 2;
-        }
-        else if (a == "--chain-warm-min-gas") {
-            if (!num("--chain-warm-min-gas", chain_warm_min_gas, 0, kAnyValue)) return 2;
-        }
-        else if (a == "--chain-warm-chain-gas") {
-            if (!num("--chain-warm-chain-gas", chain_warm_chain_gas, 0, kAnyValue)) return 2;
         }
         else if (a == "--absent-filter") {
             const std::string v = next("--absent-filter");
@@ -2102,17 +2052,10 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.extent_prefault = dbo.extent_prefault;
     pc.extent_prefault_random = extent_prefault_random;
     pc.chain_warm = chain_warm;
-    pc.chain_warm_random = chain_warm_random;
     pc.nocap_ahead = nocap_ahead;
-    pc.nocap_ahead_random = nocap_ahead_random;
-    pc.nocap_ahead_threads = static_cast<unsigned>(nocap_ahead_threads);
-    pc.nocap_ahead_min_gas = nocap_ahead_min_gas;
     pc.precompile_cache = precompile_cache;
     pc.precompile_cache_random = precompile_cache_random;
     pc.precompile_cache_min_gas = precompile_cache_min_gas;
-    pc.nocap_ahead_wide_at = static_cast<uint32_t>(nocap_ahead_wide_at);
-    pc.chain_warm_min_gas = chain_warm_min_gas;
-    pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.warm_reads_late = warm_reads_late;
     pc.warm_reads_random = warm_reads_random;
     pc.absent_filter = absent_filter;
@@ -2147,8 +2090,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("catchup_commit_batch_auto", pc.catchup_commit_batch_auto);
         pr("catchup_commit_mem_auto", pc.catchup_commit_mem_auto);
         pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
-        pr("chain_warm", pc.chain_warm + 2 * pc.chain_warm_random);
-        pr("nocap_ahead", pc.nocap_ahead + 2 * pc.nocap_ahead_random);
+        pr("chain_warm", pc.chain_warm);
+        pr("nocap_ahead", pc.nocap_ahead);
         pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);

@@ -40,7 +40,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kScoutSalt, 0x61c8864680b583ebull) \
     X(kScoutBudgetSalt, 0x2545f4914f6cd917ull) \
     X(kCodeReadaheadSalt, 0x6c6f3b1d9a0e4f27ull) \
-    X(kChainWarmSalt, 0x2f4a7c15d3e9b861ull) \
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
     X(kExtentPrefaultSalt, 0x7e2a91c4b3d6508full) \
     X(kReadMemoSalt, 0x3a8f05c5d1b7e94dull) \
@@ -48,7 +47,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
-    X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
     X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
     X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
@@ -114,12 +112,6 @@ inline bool code_readahead_arm(uint64_t block_number) noexcept {
 inline bool warm_reads_late_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWarmReadsSalt) & 1) != 0;
 }
-//! --chain-warm random: the block's arm (1 = later txs of heavy chains run warm-only).
-inline bool chain_warm_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kChainWarmSalt) & 1) != 0;
-}
-//! --nocap-ahead random: the block's arm (1 = the transactions over the floor are walked).
-inline bool nocap_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAheadSalt) & 1) != 0; }
 //! --precompile-cache random: the block's arm (1 = cache used).
 inline bool precompile_cache_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kPrecompileCacheSalt) & 1) != 0;

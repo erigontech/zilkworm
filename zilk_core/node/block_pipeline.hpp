@@ -549,12 +549,12 @@ class BlockPipeline {
         //! --chain-warm: each later tx (pos >= 1) of a chain whose later txs each declare >= chain_warm_min_gas and whose
         //! gas limits sum >= chain_warm_chain_gas also runs warm-only on an idle worker: pre-block state, sender nonce set
         //! to the tx's, balance raised to the tx's max cost if short; no capture, only cache fills read from the db.
-        //! Random: per block, VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
-        bool chain_warm{false}, chain_warm_random{false};
+        //! VALID line `chain_warm`, meters us.parts chain_warm_{txs,reads,us}.
+        bool chain_warm{false};  // test hook: the node always warms chains (fold P5a)
         //! --nocap-ahead: a transaction the serial pass runs with no capture (gas limit >= nocap_ahead_min_gas) is
         //! walked ahead on nocap_ahead_threads, one call frame per job (nocap_ahead.hpp). Cache fills only.
-        //! Random: per block, VALID line `nocap_ahead`, meters us.parts nocap_ahead_{txs,jobs,drop,reads,us}.
-        bool nocap_ahead{false}, nocap_ahead_random{false};
+        //! VALID line `nocap_ahead`, meters us.parts nocap_ahead_{txs,jobs,drop,reads,us}.
+        bool nocap_ahead{false};  // test hook: the node always walks ahead (fold P5a)
         unsigned nocap_ahead_threads{16};
         uint64_t nocap_ahead_min_gas{1'000'000};
         //! --precompile-cache: precompile calls priced >= precompile_cache_min_gas answered by input across blocks
