@@ -902,14 +902,12 @@ class ReuseTable {
         uint8_t s = static_cast<uint8_t>(r2_[i].load(std::memory_order_acquire) & kR2State);
         if (s == kR2Published) return &caps2_[i];
         if (s == kR2Queued) {
-            if (s == kR2Queued) {
-                uint8_t q = kR2Predicted | kR2Queued;
-                const uint8_t to = static_cast<uint8_t>(kR2Predicted | (on_executed ? kR2Stolen : kR2Skipped));
-                if (r2_[i].compare_exchange_strong(q, to, std::memory_order_acq_rel)) ++stats.r2_stolen;
-                return nullptr;
-            }
-            // claimed by a thread (kR2Running), or given up (kR2Skipped): what follows tells them apart
+            uint8_t q = kR2Predicted | kR2Queued;
+            const uint8_t to = static_cast<uint8_t>(kR2Predicted | (on_executed ? kR2Stolen : kR2Skipped));
+            if (r2_[i].compare_exchange_strong(q, to, std::memory_order_acq_rel)) ++stats.r2_stolen;
+            return nullptr;
         }
+        // claimed by a thread (kR2Running), or given up (kR2Skipped): what follows tells them apart
         if (s != kR2Running) return nullptr;
         const auto t0 = std::chrono::steady_clock::now();
         const auto left = std::chrono::microseconds{round_two_budget > round_two_waited_us ? round_two_budget - round_two_waited_us : 0};
