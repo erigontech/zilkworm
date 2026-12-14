@@ -534,6 +534,11 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
 
 }  // namespace
 
+void BlockPipeline::wait_nocap_jobs_for_test(uint64_t jobs) const noexcept {
+    if (nocap_ahead_ != nullptr) {
+        nocap_ahead_->wait_jobs_total(jobs, std::chrono::steady_clock::now() + std::chrono::seconds{30});
+    }
+}
 
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     : db_{db},
@@ -2086,10 +2091,18 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // lifts the first half: the plan sweeps to the end here, and the sweep kept going beside the pass predicts
         // the captures that publish after it as they come).
         silkworm::RespecRun* respec = sp.respec_plan();
+        // Before arm: a walk's root may run at once.
+        const uint64_t nocap_jobs0 = nocap_ahead_ != nullptr ? nocap_ahead_->jobs_total() : 0;
         sp.arm_nocap();
         if (nocap_ahead_fault_for_test.load(std::memory_order_relaxed) && nocap_ahead_fault_for_test.exchange(false)) {
-            if (cfg_.test_hooks != nullptr && cfg_.test_hooks->nocap_ahead_hold_us != 0) {
-                std::this_thread::sleep_for(std::chrono::microseconds{cfg_.test_hooks->nocap_ahead_hold_us});
+            const TestHooks* const hooks = cfg_.test_hooks;
+            if (hooks != nullptr && hooks->nocap_ahead_hold_us != 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds{hooks->nocap_ahead_hold_us});
+            }
+            // Test only: the throw waits for the armed walks to run their frames (a spin would starve the nice-19 walkers).
+            if (hooks != nullptr && hooks->nocap_ahead_fault_jobs != 0 && nocap_ahead_ != nullptr) {
+                nocap_ahead_->wait_jobs_total(nocap_jobs0 + hooks->nocap_ahead_fault_jobs,
+                                               std::chrono::steady_clock::now() + std::chrono::seconds{30});
             }
             throw std::bad_alloc{};
         }

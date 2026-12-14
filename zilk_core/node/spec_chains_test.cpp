@@ -771,8 +771,9 @@ struct Probe {
     std::atomic<uint64_t> reads{0}, cold_reads{0};
     std::atomic<size_t> throw_at{SIZE_MAX};  //!< the hook throws when it is called for this index, once (a worker that fails)
     std::atomic<bool> threw{false};
-    std::atomic<size_t> slow_at{SIZE_MAX};  //!< the hook holds this transaction this long before going on
-    std::atomic<int> slow_us{0};            //!< (a worker's kRunning mark, for the serial pass to wait under)
+    std::atomic<size_t> slow_at{SIZE_MAX};  //!< the hook holds this transaction before going on
+    std::atomic<int> slow_us{0};            //!< ...this long (a worker's kRunning mark, for the serial pass to wait under)
+    std::function<void()> slow_hold;        //!< when set, stands in for slow_us: a condition, not a sleep
     std::array<std::atomic<int>, kMax> warm{}, warm_done{};  //!< --chain-warm: warm-only runs begun / ended per index
     std::atomic<uint64_t> warm_late{0};      //!< warm hook calls after execute() returned
     std::atomic<int> warm_delay_us{0};       //!< each warm-only run waits this long before it runs
@@ -811,7 +812,11 @@ struct Probe {
         if (i == slow_at.load()) {
             // Held before the throw check, so a transaction can be slow AND then fail: the pass waits for the
             // capture being made, and what ends the wait is what the worker does next.
-            std::this_thread::sleep_for(microseconds{slow_us.load()});
+            if (slow_hold) {
+                slow_hold();
+            } else {
+                std::this_thread::sleep_for(microseconds{slow_us.load()});
+            }
         }
         if (i == throw_at.load() && !threw.exchange(true)) throw std::runtime_error{"the hook was told to fail"};
         int us = run_delay_us.load();
@@ -3458,18 +3463,28 @@ TEST_CASE("BlockPipeline: --nocap-ahead: the pass's end waits out a frame with n
     }
     CHECK(waited == 1);
 
-    // The throw: internal error, the walk had run (the hold), nothing is left running; the same block is then VALID.
-    r.hooks.nocap_ahead_hold_us = 20'000;
+    // The throw: internal error once the walk has run every frame (the count, not a sleep); nothing is left running;
+    // the same block is then VALID.
+    r.hooks.nocap_ahead_hold_us = 0;
+    r.hooks.nocap_ahead_fault_jobs = FanRig::kJobs;
     const FanRig::Txs b = f.whole_gas_block(f.fan, 100, FanRig::kFanGas);
     const auto block = f.build(b.txs, b.used, b.ok);
     const auto control = f.rigs.rigs[0]->run(block);
     REQUIRE(control.status == Status::kValid);
     const uint64_t jobs0 = r.pipe->nocap_ahead_jobs_for_test();
+    // The racing spec run of tx 0 is held until the walk has run every frame (a condition, not a sleep), so its
+    // capture cannot moot the walk before the throw.
+    r.probe->slow_us.store(0);
+    r.probe->slow_hold = [p = r.pipe.get(), done = jobs0 + FanRig::kJobs] { p->wait_nocap_jobs_for_test(done); };
     r.pipe->nocap_ahead_fault_for_test.store(true);
     const auto thrown = r.run(block);
     CHECK(thrown.status == Status::kInternalError);
     CHECK_FALSE(r.pipe->nocap_ahead_fault_for_test.load());
     CHECK(r.pipe->nocap_ahead_jobs_for_test() - jobs0 == FanRig::kJobs);
+    r.probe->slow_hold = nullptr;
+    r.probe->slow_us.store(20'000);
+    r.hooks.nocap_ahead_fault_jobs = 0;
+    r.hooks.nocap_ahead_hold_us = 20'000;  // the re-run's walk races its pass
     const auto again = r.run(block);
     REQUIRE(again.status == Status::kValid);
     CHECK(again.state_root == control.state_root);
