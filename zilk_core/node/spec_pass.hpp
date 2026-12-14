@@ -117,11 +117,6 @@ inline bool pass_ahead_for(const BlockPipeline::Config& c, uint64_t number) noex
     return c.pass_ahead_random ? pass_ahead_arm(number) : c.pass_ahead;
 }
 
-//! The block's fed-defer arm: the flag, or under --fed-defer random a draw by the number.
-inline bool fed_defer_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.fed_defer_random ? fed_defer_arm(number) : c.fed_defer;
-}
-
 
 //! The block's --warm-reads arm (1 = the read-only paths warm after the reply), a draw by the number under random.
 inline bool warm_reads_late_for(const BlockPipeline::Config& c, uint64_t number) noexcept {

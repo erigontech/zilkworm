@@ -481,7 +481,6 @@ struct Outcome {
     uint32_t memo_hits{0}, memo_puts{0};
     //! The block's --map3-async random arm; unset otherwise.
     //! The block's --fed-defer random arm; unset otherwise.
-    std::optional<bool> fed_defer_arm;
     //! The block's --fixed-off-path random arm; unset otherwise.
     std::optional<bool> fixed_off_arm;
     //! The block's --respec-job-gas random arm (1 = used); unset otherwise.

@@ -878,7 +878,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         const bool map3_async =
             cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.map3_async;
         const bool fed_defer =
-            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
+            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.fed_defer;
         respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                        cfg.respec_late_sweep && spec_race, map3_async, fed_defer);
         respec->set_job_gas_by_used(cfg.respec_job_gas_used);
@@ -954,8 +954,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             const bool map3_async =
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.map3_async;
             const bool fed_defer =
-                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
-            if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
+                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.fed_defer;
             if (!respec) {  // no --respec: the whole plan here, as always
                 probe::hit(probe::kRespecLate);
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
