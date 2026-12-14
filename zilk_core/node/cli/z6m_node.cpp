@@ -414,6 +414,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--chain-warm-chain-gas", "#", nullptr, "the chain's gas sum is the record's 8000000"},
     {"--prefetch-skip-warmed", "on,off", nullptr,
      "the trie-path prefetch always skips the paths the shared warming walked (on; pf_skip on the VALID line)"},
+    {"--code-readahead", "on,off,random", nullptr,
+     "a code value's pages are always advised in one madvise when it crosses a page (on; VALID code_ra 0/1)"},
     {"--p4-certain", "on,off,random", nullptr,
      "a block's certain keys are always read at arrival on the certain readers (default on; needs --front-overlap)"},
     {"--fold-warm", "on,off,random", nullptr,
@@ -975,12 +977,6 @@ void usage() {
         "                         (default 0: every miss a placeholder, v1); random per block\n"
         "                         0 or 16, VALID line scout_budget 0/16, us.parts\n"
         "                         scout_budget_reads\n"
-        "  --code-readahead <on|off|random>\n"
-        "                         HostDb::get_code advises a code value's pages in one madvise\n"
-        "                         when the value crosses a page: the 4 KiB serial faults become\n"
-        "                         one readahead (no copy; a value in one page, no call).\n"
-        "                         Default on; random per block, VALID line code_ra 0/1,\n"
-        "                         us.parts code_ra_n/code_ra_pages\n"
         "  --precompile-cache <on|off|random>\n"
         "                         a precompile call priced >= --precompile-cache-min-gas is\n"
         "                         answered from a process-wide cache keyed by its exact input\n"
@@ -1148,7 +1144,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     auto spec_scout = BlockPipeline::Config::Scout::kOff;
     uint32_t scout_miss_budget = 0;
     bool scout_miss_budget_random = false;
-    bool code_readahead = node_defaults::kCodeReadahead, code_readahead_random = false;
+    bool code_readahead = node_defaults::kCodeReadahead;  // test hook: the node always readsaheads code (fold P5a)
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool chain_warm = node_defaults::kChainWarm;  // test hook: the node always warms chains (fold P5a)
     bool nocap_ahead = node_defaults::kNocapAhead;  // test hook: the node always walks ahead (fold P5a)
@@ -1345,12 +1341,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 std::fprintf(stderr, "--spec-scout: on, off, random or auto\n");
                 return 2;
             }
-        }
-        else if (a == "--code-readahead") {
-            const auto k = parse_knob(next("--code-readahead"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--code-readahead: on, off or random\n"); return 2; }
-            code_readahead = *k == Knob::On;
-            code_readahead_random = *k == Knob::Random;
         }
         else if (a == "--precompile-cache") {
             const auto k = parse_knob(next("--precompile-cache"), /*allow_random=*/true);
@@ -2008,7 +1998,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.spec_scout_miss_budget = scout_miss_budget;
     pc.spec_scout_miss_budget_random = scout_miss_budget_random;
     pc.code_readahead = code_readahead;
-    pc.code_readahead_random = code_readahead_random;
     pc.extent_prefault = dbo.extent_prefault;
     pc.extent_prefault_random = extent_prefault_random;
     pc.chain_warm = chain_warm;
@@ -2054,7 +2043,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
-        pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
+        pr("code_readahead", pc.code_readahead);
         pr("early_storage_fold", pc.early_storage_fold);
         pr("emit_witness", pc.emit_witness);
         pr("exec_start_cap", static_cast<uint8_t>(pc.exec_start_cap));  // 0 fixed, 1 random, 2 adapt, 3 adapt-ab

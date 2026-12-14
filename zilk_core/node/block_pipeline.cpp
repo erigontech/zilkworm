@@ -1436,9 +1436,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     // --code-readahead: the block's arm, for every reader of the block (engine, workers, prefetch,
     // certain). Like the extent's, applied once the wait below has joined the previous commit and held
     // until the next block arms its own: that commit's after-reply reads follow their own block's draw.
-    const bool code_ra = block.header.number != 0 &&
-                          (cfg_.code_readahead || (cfg_.code_readahead_random && code_readahead_arm(block.header.number)));
-    if (cfg_.code_readahead || cfg_.code_readahead_random) out.code_ra_arm = code_ra;
+    const bool code_ra = block.header.number != 0 && cfg_.code_readahead;
+    if (cfg_.code_readahead) out.code_ra_arm = code_ra;
     // --extent-prefault: the block's arm, set once the wait below has joined the previous commit and held until the next block arms its own (the after-reply commit and late warm follow it).
     const auto ext_pf = block.header.number != 0 && cfg_.extent_prefault_random
                              ? static_cast<ExtentPrefault>(extent_prefault_arm(block.header.number))

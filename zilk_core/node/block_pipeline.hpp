@@ -537,9 +537,8 @@ class BlockPipeline {
         uint32_t spec_scout_miss_budget{0};
         bool spec_scout_miss_budget_random{false};
         //! --code-readahead: HostDb::get_code advices a code value's pages in one madvise when it crosses
-        //! a page, so the drive reads them together. Random: per block, VALID line `code_ra`,
-        //! meters us.parts code_ra_{n,pages}.
-        bool code_readahead{false}, code_readahead_random{false};
+        //! a page, so the drive reads them together. VALID line `code_ra`, meters us.parts code_ra_{n,pages}.
+        bool code_readahead{false};  // test hook: the node always readsaheads code (fold P5a)
         //! --extent-prefault: what a region lookup advises before its binary search -- on = the whole extent,
         //! slots = the header page and the slot table, off = nothing. Random: per block, one of the three by
         //! its number. VALID line `extent_prefault` 0/1/2 when not left unset; meters us.parts
