@@ -435,6 +435,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "(on); a collection that gave up or a cache tagged off the old head still drops that cache whole"},
     {"--shared-code-cache", "on,off", nullptr,
      "one code-analysis cache for every EVM, across blocks and threads, is always on", nullptr, false, true},
+    {"--read-memo", "on,off,random", nullptr,
+     "the engine always reads the block's speculative worker answers before the flat cache (on); "
+     "a re-run, an overlay block and a closed memo still read the cache"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -761,10 +764,6 @@ void usage() {
         "                         making at most <n> us (default 1000), and 6 times that in all\n"
         "                         for a block, then executes the transaction itself; one that no\n"
         "                         thread has started is not waited for\n"
-        "  --read-memo <on|off|random>\n"
-        "                         the engine reads the block's speculative workers' backend\n"
-        "                         answers (a lock-free table, same snapshot only) before the shared\n"
-        "                         flat cache (default on; off turns it off; random: a draw per block)\n"
         "  --respec-late-sweep <on|off|random>\n"
         "                         with the race, keep the plan's sweep going after the cap\n"
         "                         (default on): a first capture that publishes late is predicted\n"
@@ -1053,7 +1052,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
     bool sweep_in_wait = node_defaults::kSweepInWait, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
-    bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
+    bool read_memo = node_defaults::kReadMemo;  // test hook: the node always reads the worker answers first (fold P5b)
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
@@ -1332,12 +1331,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_threads_given = true;
         }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
-        else if (a == "--read-memo") {
-            const auto k = parse_knob(next("--read-memo"), true);
-            if (!k) { std::fprintf(stderr, "--read-memo: on, off or random\n"); return 2; }
-            read_memo = *k == Knob::On;
-            read_memo_random = *k == Knob::Random;
-        }
         else if (a == "--respec-late-sweep") {
             const std::string v = next("--respec-late-sweep");
             const auto k = parse_knob(v, true);
@@ -1884,7 +1877,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.sweep_in_wait = sweep_in_wait;
     pc.sweep_in_wait_random = sweep_in_wait_random;
     pc.read_memo = read_memo;
-    pc.read_memo_random = read_memo_random;
     const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
     pc.note_after_reply = knob_or(note_after_reply, node_defaults::kNoteAfterReply) == Knob::On;
     pc.note_after_reply_random = note_after_reply == Knob::Random;
@@ -2009,7 +2001,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("prefetch_skip_warmed", pc.prefetch_skip_warmed);
         pr("prefetch_threads", pc.prefetch_threads);
         pr("prewarm_threads", pc.prewarm_threads);
-        pr("read_memo", pc.read_memo + 2 * pc.read_memo_random);
+        pr("read_memo", pc.read_memo);
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);

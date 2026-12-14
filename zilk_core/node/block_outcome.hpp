@@ -478,9 +478,7 @@ struct Outcome {
     std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
-    //! The block's --read-memo random arm; unset otherwise.
-    std::optional<bool> read_memo_arm;
-    //! --read-memo: the engine's reads the block memo answered; the workers' entries in it.
+    //! The engine's reads the block memo answered; the workers' entries in it.
     uint32_t memo_hits{0}, memo_puts{0};
     //! The block's --spec-race-serial random arm; unset otherwise.
     std::optional<bool> srace_arm;

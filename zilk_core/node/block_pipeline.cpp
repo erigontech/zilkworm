@@ -673,7 +673,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
         // wants the same width.
         front_pool_ = std::make_unique<ThreadPool>(n);
     }
-    if (cfg_.read_memo || cfg_.read_memo_random) read_memo_ = std::make_unique<BlockReadMemo>();
+    if (cfg_.read_memo) read_memo_ = std::make_unique<BlockReadMemo>();
     if (const unsigned readers = certain_readers(cfg_); readers != 0) {
         // The readers of a block's certain keys (--p4-certain) and of its scout misses (--spec-scout): their own
         // threads, so the reads run beside execution and never on the engine thread. Four for the certain keys:
@@ -1711,11 +1711,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // Every value the recorder sees is as of the parent block.
         auto& backend = held->backend.emplace(db_, *w, cfg_.verify_account_trie);
         backend.set_flat_cache(flat_reader);
-        // --read-memo: off on the overlay and in a re-run; no putter of the last block is alive (joined at its hand-over).
+        // The memo is off on the overlay, in a re-run, and once it is closed; no putter of the last block is alive (joined at its hand-over).
         if (read_memo_) {
-            const bool arm = cfg_.read_memo_random ? read_memo_arm(block.header.number) : cfg_.read_memo;
-            if (cfg_.read_memo_random) out.read_memo_arm = arm;
-            if (arm && !no_reuse_once_ && !plan.on_overlay()) {
+            if (!no_reuse_once_ && !plan.on_overlay()) {
                 read_memo_->begin(w->id());
                 backend.set_memo_reader(read_memo_.get());
             } else {

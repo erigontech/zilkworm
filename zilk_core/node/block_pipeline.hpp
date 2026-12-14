@@ -265,10 +265,8 @@ class BlockPipeline {
         //! too. Needs --respec and a speculative pass. Random: per block, VALID line
         //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us.
         bool sweep_in_wait{false}, sweep_in_wait_random{false};
-        //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
-        bool read_memo{false};
-        //! --read-memo random: each block draws on/off (a hash of its number); the VALID line says which (read_memo).
-        bool read_memo_random{false};
+        //! Read the block's worker answers (BlockReadMemo) before the flat cache.
+        bool read_memo{false};  // test hook: the node always reads them (fold P5b)
         //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
         //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
         bool note_after_reply{false};

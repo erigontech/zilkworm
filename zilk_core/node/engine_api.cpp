@@ -1284,8 +1284,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 std::to_string(job.out.flat_main_acc_hit_us) + "," +
                                 std::to_string(job.out.flat_main_slot_hit_us) + "," +
                                 std::to_string(job.out.flat_main_code_hit_us) + "]" +
-                                (job.out.read_memo_arm ? ",\"read_memo\":" + std::to_string(*job.out.read_memo_arm ? 1 : 0)
-                                                       : std::string{}) +
                                 (job.out.memo_puts != 0 || job.out.memo_hits != 0
                                      ? ",\"memo_hits\":" + std::to_string(job.out.memo_hits) +
                                            ",\"memo_puts\":" + std::to_string(job.out.memo_puts)
