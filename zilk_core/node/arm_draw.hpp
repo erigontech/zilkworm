@@ -33,7 +33,7 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
-    X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
+    X(kCapAdaptAbSalt, 0x3189275bf169f598ull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
 Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
 #undef Z6M_ARM_SALT_DEF
