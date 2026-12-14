@@ -425,6 +425,10 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--fold-warm", "on,off,random", nullptr,
      "the prefetch always leaves a covered account's written slots out until its early fold has read them; "
      "WIN on both nodes"},
+    // Fold P5b (2026-12-14): the cache / db fold-on flags; each value is the record's. The Config members stay
+    // as test hooks, so the booleans accept every spelling the old rigs and arm files used.
+    {"--pool-fill-keep", "on,off", nullptr,
+     "a pool round's flat-cache fills always survive commits that did not write them (on; poolfill on the VALID line)"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -654,13 +658,6 @@ void usage() {
         "                         before (default off). Measured 2026-11-27 with\n"
         "                         the other hot-state flags on (below): +3.4 ms per\n"
         "                         payload median; off stays the default\n"
-        "  --pool-fill-keep <on|off>\n"
-        "                         a txpool pre-execution round's flat-cache fills\n"
-        "                         are kept when a commit moved the cache's epoch\n"
-        "                         mid-round, for the keys that commit did not write\n"
-        "                         (it was dropped whole); needs --flat-cache-mb.\n"
-        "                         on (the default); poolfill on the VALID line\n"
-        "                         counts the fills either way\n"
         "  --cache-targeted-unwind <on|off>\n"
         "                         an unwind or a reorg brings the keys the rolled-\n"
         "                         back blocks' undo records name back to what the\n"
@@ -1103,7 +1100,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
     bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // --cache-targeted-unwind: an unwind restores the keys it names
     bool cache_targeted_unwind_given = false;
-    bool pool_fill_keep = node_defaults::kPoolFillKeep;  // --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write them
+    bool pool_fill_keep = node_defaults::kPoolFillKeep;  // test hook: the node always keeps a pool round's fills (fold P5b)
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
     std::optional<CapMode> exec_start_cap;  // --exec-start-cap fixed|random|adapt|adapt-ab
@@ -1274,12 +1271,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--flat-cache-mb") {
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
-        }
-        else if (a == "--pool-fill-keep") {
-            const std::string v = next("--pool-fill-keep");
-            if (v == "on") pool_fill_keep = true;
-            else if (v == "off") pool_fill_keep = false;
-            else { std::fprintf(stderr, "--pool-fill-keep: on or off\n"); return 2; }
         }
         else if (a == "--cache-targeted-unwind") {
             const std::string v = next("--cache-targeted-unwind");

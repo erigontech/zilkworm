@@ -321,13 +321,12 @@ class BlockPipeline {
         //! commit updates it from the block's write set. 0 (the default) turns it off
         //! and leaves every read as it was.
         size_t flat_cache_bytes{0};
-        //! --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write their key. Off: dropped.
-        bool pool_fill_keep{false};
         //! H1: an unwind or a reorg leaves the cross-block caches alone except
         //! for the keys the rolled-back blocks' undo records name, which are
-        //! brought back to what the database is restored to. Off by default:
-        //! both caches are dropped whole (today's behaviour).
+        //! brought back to what the database is restored to. Off: both caches
+        //! are dropped whole (the fallback the tests compare against).
         bool cache_targeted_unwind{false};
+        bool pool_fill_keep{false};  // test hook: the node always keeps a pool round's fills (fold P5b)
         //! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from CapAdapt's
         //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
         //! fixed 2000 us control): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
