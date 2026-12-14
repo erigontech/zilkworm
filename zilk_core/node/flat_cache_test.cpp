@@ -5378,7 +5378,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the re-speculation's figu
                                           "respec_late_txs",
                                           "respec_late_queued", "respec_late_us",
                                           "respec_sw", "respec_sw_pred_us", "respec_sw_add_us", "respec_sw_deps_us",
-                                          "respec_sw_jobs_us"};
+                                          "respec_sw_jobs_us", "respec_sw_wait_txs", "respec_sw_wait_us"};
     const auto peak = std::find(parts.begin(), parts.end(), "warm_wr_mf");  // the last of the warming's (--warm-reads)
     REQUIRE(peak != parts.end());
     REQUIRE(parts.end() - peak > static_cast<std::ptrdiff_t>(respec.size()) + 1);
