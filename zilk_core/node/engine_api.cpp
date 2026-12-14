@@ -34,6 +34,7 @@
 #include <zilk_core/node/cl_stamps.hpp>
 #include <zilk_core/node/jwt.hpp>
 #include <zilk_core/node/arm_draw.hpp>
+#include <zilk_core/node/fold_probe.hpp>
 #include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/pipeline_util.hpp>
 #include <zilk_core/node/witness_store.hpp>
@@ -1317,6 +1318,7 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 // --absent-filter: the block's cumulative probes, "absent" answers,
                                 // verify false negatives, state and GiB; "" with the flag off
                                 (detail ? pipe_.absent_json() : std::string{}) +
+                                probe::json() +
                                 // "us" and "majflt" come last, so that nothing before them moves. "us":
                                 // the pipeline's stretches in microseconds (pipeline = their sum + untimed);
                                 // "parts" splits sync, setup, prewarm, exec, prefetch, witness and tail, and
@@ -2283,6 +2285,8 @@ std::string EngineApi::handle(std::string_view body) {
         }
     }
     if (scanned) ++scan_fast_;
+    else if (is_new_payload || (!payload_scan_ && body.find("engine_newPayloadV") != std::string_view::npos))
+        probe::hit(probe::kScanMiss);
 
     ScannedRequest scanned_req;
     if (scanned) {
@@ -2871,6 +2875,7 @@ std::string EngineApi::handle(std::string_view body) {
             const bool note_arm = pipe_.config().note_after_reply_random
                                       ? note_after_reply_arm(note_block_number)
                                       : pipe_.config().note_after_reply;
+            if (!note_arm) probe::hit(probe::kNoteInline);
             {
                 if (!note_arm) {
                     const auto t_probe = std::chrono::steady_clock::now();

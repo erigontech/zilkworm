@@ -42,6 +42,7 @@ extern char** environ;
 #include <zilk_core/node/diff_api.hpp>
 #include <zilk_core/node/diff_saver.hpp>
 #include <zilk_core/node/engine_api.hpp>
+#include <zilk_core/node/fold_probe.hpp>
 #include <zilk_core/node/host_db.hpp>
 #include <zilk_core/node/cl_catchup.hpp>
 #include <zilk_core/node/cl_fetch.hpp>
@@ -1818,6 +1819,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                          "turns off (it needs 2 or more); running without reuse\n",
                          reuse_mode == 1 ? "shadow" : "on", prewarm_threads);
             reuse_mode = 0;
+            probe::hit(probe::kDemote);
         } else {
             std::fprintf(stderr,
                          "--reuse-speculation %s reuses the speculative pass, which --prewarm-threads %u "
@@ -1836,6 +1838,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                          "which --reuse-speculation %s does not keep: the race is off for this run\n",
                          reuse_mode == 0 ? "off" : "shadow");
             spec_race = false;
+            probe::hit(probe::kDemote);
         } else {
             std::fprintf(stderr,
                          "--spec-race races the serial pass against the captures the workers publish, which "
@@ -1950,6 +1953,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             warn("--parallel-account-fold on folds the account trie on the --parallel-folds threads, which are "
                  "0 here: off for this run");
             parallel_account_fold = false;
+            probe::hit(probe::kDemote);
         } else {
             warn("--parallel-account-fold has no effect without --parallel-folds (its workers are those threads): "
                  "acct_fold_mode 2 on the VALID line");
@@ -1961,6 +1965,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         if (!root_writes_only_given) {  // the default rides the deferred witness; this run builds it before the reply
             warn("--root-writes-only on rides the deferred witness, which --witness-defer off turns off: off for this run");
             root_writes_only = false;
+            probe::hit(probe::kDemote);
         } else {
             warn("--root-writes-only has no effect without --witness-defer on");
         }
@@ -1974,9 +1979,13 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         warn("--extent-prefault has no effect without --extent-dir");
     }
     if (early_storage_fold && (parallel_folds == 0 || reuse_mode == 0 || !root_writes_only || !rwo_live)) {
-        if (!early_fold_given) early_storage_fold = false;  // default on: off quietly where it cannot run
-        else warn("--early-storage-fold has no effect without --parallel-folds, --reuse and --root-writes-only (with the "
-             "deferred witness): early_fold_mode 2 on the VALID line");
+        if (!early_fold_given) {  // default on: off quietly where it cannot run
+            early_storage_fold = false;
+            probe::hit(probe::kDemote);
+        } else {
+            warn("--early-storage-fold has no effect without --parallel-folds, --reuse and --root-writes-only (with the "
+                 "deferred witness): early_fold_mode 2 on the VALID line");
+        }
     }
     if (fold_parts_given && (fold_parts || fold_parts_random) && !early_storage_fold) {
         warn("--fold-parts has no effect without --early-storage-fold");
@@ -2011,6 +2020,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                                          "lands, so no boundary ever fires and nothing is written");
     }
     if (cc.demoted) {
+        probe::hit(probe::kDemote);
         // The cross-check needs the per-block commits it was built against: the
         // auto batch (the node's default, which this run did not ask for)
         // would refuse it. Demote the default, not the flag, and say so. The

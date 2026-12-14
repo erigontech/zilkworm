@@ -8,6 +8,7 @@
 //! is SpecPass's member order now.
 
 #include <zilk_core/node/db_trace.hpp>   // --db-trace roles
+#include <zilk_core/node/fold_probe.hpp>
 #include <zilk_core/node/spec_pass.hpp>
 
 #include <algorithm>
@@ -811,6 +812,9 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         if (cfg.spec_race_serial_random) out.srace_arm = reuse_table->serial_race;
         if (cfg.pass_ahead_random) out.pa_arm = pass_ahead_for(cfg, block.header.number);
         reuse_table->per_field = cfg.reuse_per_field;
+        if (!spec_race) probe::hit(probe::kRaceOff);
+        else if (!reuse_table->serial_race) probe::hit(probe::kSerialRaceOff);
+        if (!cfg.reuse_per_field) probe::hit(probe::kPerFieldOff);
     }
     // Shared warming has a worker wait for the others to finish publishing, so every worker must be able to
     // run at once: none may wait for a pool thread that a waiting one holds. The pool is built from the
@@ -931,6 +935,7 @@ void SpecPass::arm_nocap() {
 }
 
 silkworm::RespecRun* SpecPass::respec_plan() {
+    if (reuse_table && !respec_enabled(cfg)) probe::hit(probe::kRespecOff);
     if (reuse_table && respec_enabled(cfg)) {
         // The race plans on what has published, so it does not wait for
         // the workers here. Without it the re-speculation runs only once
@@ -960,6 +965,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
             if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
             if (!respec) {  // no --respec: the whole plan here, as always
+                probe::hit(probe::kRespecLate);
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                               late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
                 respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
@@ -973,6 +979,12 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             out.us.respec.mode = 1;
             (void)launch_respec(run);
             const bool pa = reuse_table->serial_race && pass_ahead_for(cfg, block.header.number);
+            if (!(late_sweep_for(cfg, block.header.number) && spec_race)) probe::hit(probe::kLateSweepOff);
+            if (!map3_async) probe::hit(probe::kMap3Off);
+            if (!fed_defer) probe::hit(probe::kFedOff);
+            if (!pa) probe::hit(probe::kPassAheadOff);
+            if (job_gas_used_for(cfg, block.header.number)) probe::hit(probe::kJobGasUsed);
+            if (cfg.respec_rounds < 3) probe::hit(probe::kRoundsLt3);
             if (pa) {
                 reuse_table->enable_ahead();
                 reuse_table->pa_armed = pa;
@@ -990,6 +1002,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 reuse_table->disable_rounds();
                 respec.reset();
             }
+            probe::hit(probe::kRespecSkip);
             out.us.respec.mode = 2;
             return nullptr;
         }

@@ -27,6 +27,7 @@
 #include <zilk_core/core/rlp/encode.hpp>
 #include <zilk_core/core/types_zz/flat_bundle.hpp>
 #include <zilk_core/node/engine_api.hpp>
+#include <zilk_core/node/fold_probe.hpp>
 #include <zilk_core/node/node_defaults.hpp>
 #include <zilk_core/node/witness_store.hpp>
 
@@ -1337,6 +1338,20 @@ TEST_CASE("node_defaults::demote drops what the node's own checks would", "[node
         CHECK(pc.reuse_mode == 0);
         CHECK_FALSE(pc.spec_race);
     }
+}
+
+TEST_CASE("fold probes: the record demotes nothing; the line prints [since last, total]", "[node][defaults][probe]") {
+    BlockPipeline::Config pc{};
+    node_defaults::apply(pc);
+    const uint64_t d0 = probe::hits(probe::kDemote);
+    node_defaults::demote(pc, 8);
+    CHECK(probe::hits(probe::kDemote) == d0);
+    node_defaults::demote(pc, 0);  // early fold + account fold
+    CHECK(probe::hits(probe::kDemote) == d0 + 2);
+    (void)probe::json();
+    CHECK(probe::json().find("\"demote\":[0,") != std::string::npos);
+    probe::hit(probe::kDemote);
+    CHECK(probe::json().find("\"demote\":[1," + std::to_string(d0 + 3) + "]") != std::string::npos);
 }
 
 TEST_CASE("node_defaults::demote fills the race's cap only where no cap is set", "[node][defaults]") {
