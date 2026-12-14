@@ -2081,13 +2081,10 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (hooks != nullptr && hooks->nocap_ahead_hold_us != 0) {
                 std::this_thread::sleep_for(std::chrono::microseconds{hooks->nocap_ahead_hold_us});
             }
-            // Test only: the throw waits for the armed walks to run their frames -- a condition, not a sleep.
+            // Test only: the throw waits for the armed walks to run their frames (a spin would starve the nice-19 walkers).
             if (hooks != nullptr && hooks->nocap_ahead_fault_jobs != 0 && nocap_ahead_ != nullptr) {
-                const uint64_t target = nocap_ahead_->jobs_total() + hooks->nocap_ahead_fault_jobs;
-                const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{30};
-                while (nocap_ahead_->jobs_total() < target && std::chrono::steady_clock::now() < give_up) {
-                    std::this_thread::yield();
-                }
+                nocap_ahead_->wait_jobs(hooks->nocap_ahead_fault_jobs,
+                                         std::chrono::steady_clock::now() + std::chrono::seconds{30});
             }
             throw std::bad_alloc{};
         }

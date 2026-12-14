@@ -31,6 +31,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -97,6 +98,8 @@ class NocapAhead {
     unsigned threads() const noexcept { return static_cast<unsigned>(threads_.size()); }
     //! Frames run since construction (tests: a walk ran on a block that reports no figures).
     uint64_t jobs_total() const noexcept { return jobs_total_.load(std::memory_order_relaxed); }
+    //! Test: blocks until `jobs` more frames have run or the deadline (a spin would starve the nice-19 walkers).
+    void wait_jobs(uint64_t jobs, std::chrono::steady_clock::time_point deadline) noexcept;
 
     //! Before the serial pass.
     void arm(Ctx ctx) noexcept;
@@ -138,7 +141,7 @@ class NocapAhead {
     void release_(Run& run) noexcept;                // mu_ held: drops its queued frames
 
     std::mutex mu_;
-    std::condition_variable work_cv_, idle_cv_;
+    std::condition_variable work_cv_, idle_cv_, jobs_cv_;
     size_t q_bytes_{0};      // mu_: the queued jobs' calldata
     bool narrow_busy_{false};  // mu_: a worker is on a narrow walk's frame
     bool armed_{false};      // mu_
@@ -149,6 +152,7 @@ class NocapAhead {
     unsigned n_runs_{0};     // written by the engine thread under mu_; the workers read it under mu_
     std::atomic<uint32_t> txs_{0}, early_{0}, wide_{0}, cut_{0}, jobs_{0}, dropped_{0}, reads_{0};
     std::atomic<uint64_t> ns_{0}, cpu_ns_{0}, jobs_total_{0};
+    std::atomic<bool> jobs_waiting_{false};  // a waiter is in wait_jobs: workers notify then
     int engine_cpu_{-1};
     std::vector<std::thread> threads_;
 };
