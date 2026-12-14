@@ -673,7 +673,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 LVL = {"CRIT": "error", "ERRO": "error", "ERROR": "error", "EROR": "error", "WARN": "warn", "WARNING": "warn",
        "INFO": "info", "DEBG": "debug", "DEBUG": "debug", "TRCE": "debug"}
 ERRWORD = re.compile(r"\bINVALID\b(?![=:])|root mismatch|\bpanic|\bfatal\b|terminate called|Segmentation fault|Assertion|\bERROR\b|\b[Ee]rror:|\bfailed\b(?![=:]\s*0)")
-NODE_DEBUG = {"flat_cache", "stub_fault", "diff_saver", "ancestor_cache", "coalesce", "reuse_fallback"}
+NODE_DEBUG = {"flat_cache", "stub_fault", "diff_saver", "ancestor_cache", "reuse_fallback"}
 
 
 def _node_line(l):
