@@ -57,6 +57,14 @@ namespace {
         }();
         return ns;
     }
+    template <class F>
+    struct AtExit {
+        F f;
+        ~AtExit() { f(); }
+    };
+    template <class F>
+    AtExit(F) -> AtExit<F>;
+
     //! The written-set shadow over one check: counts every key; on a sampled check (`timed`) also charges the eligible
     //! keys' stretches, one clock read per eligibility edge (SerialStats::Wset).
     class WsetClock {
@@ -424,33 +432,31 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
         while (di < d.size() && d[di] < wk) ++di;
         return !cap.wset_unknown && !(di < d.size() && d[di] == wk);
     };
-    bool pre = false;
-    if (timed) {
-        const auto t0 = WsClock::now();
-        try {
-            wset_elig_.clear();
-            wset_elig_.reserve(cap.accounts.size() + cap.slots.size() + cap.codes.size());
-            for (const auto& r : cap.accounts) wset_elig_.push_back(clean() && !written_.account(r.addr)), ++wk;
-            for (const auto& s : cap.slots) wset_elig_.push_back(clean() && !written_.slot(s.addr, s.key)), ++wk;
-            for (const auto& a : cap.codes) wset_elig_.push_back(clean() && !written_.account(a)), ++wk;
-            pre = true;
-        } catch (...) {
-        }
-        wk = di = 0;
-        ws->pre_ns += ns_since(t0) + 2 * clock_read_ns();
-    }
     auto elig_acc = [&](const evmc::address& a) noexcept {
         if (ws == nullptr) return false;
-        const bool e = pre ? wset_elig_[wk] != 0 : clean() && !written_.account(a);
+        const bool e = clean() && !written_.account(a);
         ++wk;
         return e;
     };
     auto elig_slot = [&](const evmc::address& a, const evmc::bytes32& k) noexcept {
         if (ws == nullptr) return false;
-        const bool e = pre ? wset_elig_[wk] != 0 : clean() && !written_.slot(a, k);
+        const bool e = clean() && !written_.slot(a, k);
         ++wk;
         return e;
     };
+    // A timed check redoes its lookups once after the loops, on warm data, to price them (pre_ns per s_keys).
+    const AtExit post{[&]() noexcept {
+        if (!timed) return;
+        const size_t n = wk;
+        const auto t0 = WsClock::now();
+        wk = di = 0;
+        uint32_t hits = 0;
+        for (size_t i = 0; i < cap.accounts.size() && wk < n; ++i) hits += elig_acc(cap.accounts[i].addr);
+        for (size_t i = 0; i < cap.slots.size() && wk < n; ++i) hits += elig_slot(cap.slots[i].addr, cap.slots[i].key);
+        for (size_t i = 0; i < cap.codes.size() && wk < n; ++i) hits += elig_acc(cap.codes[i]);
+        ws->pre_ns += ns_since(t0) + 2 * clock_read_ns();
+        ws->s_post += hits;
+    }};
     WsetClock wclock{ws, wset_round_, timed};  // after `loops`: closes before the lap's mark
     loops.enter(SerialStats::kAcc, BackendReads::kAccount);
     for (const auto& r : cap.accounts) {

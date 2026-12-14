@@ -219,7 +219,6 @@ class ExecutionProcessor {
     uint32_t access_index_{0};  //!< the EIP-7928 index of the work in progress, for observer_
     bool applied_from_capture_{false};  //!< the diff being applied is a capture's, not an execution's (AppliedObserver)
     WrittenSet written_;              //!< the serial pass's writes so far (SerialStats::Wset)
-    std::vector<uint8_t> wset_elig_;  //!< per key of the check in hand: eligible
     bool wset_round_{false};          //!< the check in hand is not a first capture's
     bool wset_track_{true};           //!< written_ follows every apply (workers always; the serial pass with a table)
     bool wset_ok_{true};              //!< ...and has missed none
