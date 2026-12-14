@@ -36,7 +36,7 @@ compared across runs.
 | `gas` | the block's gas used |
 | `txs` | the block's transaction count |
 | `witness_bytes` | the size of the block's witness (MFBD), before the log encodes it |
-| `offpath` | fold probes (fold_probe.hpp): `{name:[since the previous VALID line, since start]}`, non-zero only; absent while all are 0. Hits of the off branches the flag fold deletes at 0 live hits: `demote` startup demotion, `root_full` fold not writes-only, `wit_pre` witness before the reply, `early_off` no early fold, `fold_serial` no fold workers, `no_table` no reuse table, `no_front` senders without a front pass, `scan_miss` newPayload by full parse, `respec_off` / `respec_late` (no sweep-in-wait set-up) / `respec_skip` (respec mode 2) |
+| `offpath` | fold probes (fold_probe.hpp): `{name:[since the previous VALID line, since start]}`, non-zero only; absent while all are 0. Hits of the off branches the flag fold deletes at 0 live hits: `demote` startup demotion, `root_full` fold not writes-only, `wit_pre` witness before the reply, `early_off` no early fold, `fold_serial` no fold workers, `no_table` no reuse table, `no_front` senders without a front pass, `scan_miss` newPayload by full parse, `respec_off` / `respec_late` (no sweep-in-wait set-up) / `respec_skip` (respec mode 2); per reuse table `reuse_shadow`, `race_off`, `serial_race_off`, `per_field_off`; per block `rebase_off`, `fixed_path_off`, `note_inline`, `acct_fold_off`, `acct_dels_off`; per respec run `late_sweep_off`, `map3_off`, `fed_off`, `pass_ahead_off`, `job_gas_used`, `rounds_lt3`. A reuse-fallback re-run counts its block twice |
 
 ## Cache and reuse totals (both shapes)
 

@@ -2890,6 +2890,7 @@ std::string EngineApi::handle(std::string_view body) {
             const bool note_arm = pipe_.config().note_after_reply_random
                                       ? note_after_reply_arm(note_block_number)
                                       : pipe_.config().note_after_reply;
+            if (!note_arm) probe::hit(probe::kNoteInline);
             {
                 if (!note_arm) {
                     const auto t_probe = std::chrono::steady_clock::now();

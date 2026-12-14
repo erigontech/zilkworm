@@ -3,6 +3,7 @@
 //
 // Hit counters on the off branches the flag fold (P6-P8) would delete: a branch is deleted only at 0 live hits.
 // VALID prints "offpath":{"<name>":[since the last line, since start]}, non-zero members only.
+// A reuse-fallback re-run (execute(..., nullptr)) counts its block twice: inflation only errs toward keeping a branch.
 
 #pragma once
 
@@ -26,12 +27,32 @@ enum Id : uint8_t {
     kRespecOff,    // a reuse table with the re-speculation off
     kRespecLate,   // the re-speculation planned at the barrier, not in the wait (no sweep-in-wait set-up)
     kRespecSkip,   // the re-speculation on, but not run for the block (respec mode 2)
+    kReuseShadow,  // a reuse table in shadow mode (reuse-speculation 1)
+    kRaceOff,      // a reuse table without the race
+    kSerialRaceOff,  // the race without the serial race (spec-race-serial off or reexec-max-gas 0)
+    kPerFieldOff,  // a reuse table without per-field reuse
+    kRebaseOff,    // a block without rebase-acct
+    kFixedPathOff,  // a block without the fixed-off path
+    kNoteInline,   // the post-execute notes before the reply (note-after-reply off)
+    kAcctFoldOff,  // parallel folds without the account fold on them
+    kAcctDelsOff,  // the account fold without acct-fold-deletes
+    kLateSweepOff,  // a respec run without the late sweep
+    kMap3Off,      // a respec run without map3-async
+    kFedOff,       // a respec run without fed-defer
+    kPassAheadOff,  // a respec run without pass-ahead
+    kJobGasUsed,   // a respec run with job gas by used (not limit)
+    kRoundsLt3,    // a respec run with fewer than 3 rounds
     kCount
 };
 
 inline constexpr std::array<const char*, kCount> kName{"demote",    "root_full",  "wit_pre",    "early_off",
                                                        "fold_serial", "no_table", "no_front",   "scan_miss",
-                                                       "respec_off", "respec_late", "respec_skip"};
+                                                       "respec_off", "respec_late", "respec_skip", "reuse_shadow",
+                                                       "race_off",  "serial_race_off", "per_field_off", "rebase_off",
+                                                       "fixed_path_off", "note_inline", "acct_fold_off", "acct_dels_off",
+                                                       "late_sweep_off", "map3_off", "fed_off", "pass_ahead_off",
+                                                       "job_gas_used", "rounds_lt3"};
+static_assert(kName[kCount - 1] != nullptr);  // one name per Id
 
 inline std::array<std::atomic<uint64_t>, kCount> g_hits{};
 inline std::array<std::atomic<uint64_t>, kCount> g_printed{};

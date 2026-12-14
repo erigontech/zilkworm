@@ -1710,6 +1710,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
 
         const bool fixed_off = cfg_.fixed_off_path_random ? fixed_off_arm(block.header.number) : cfg_.fixed_off_path;
         if (cfg_.fixed_off_path_random) out.fixed_off_arm = fixed_off;
+        if (!fixed_off) probe::hit(probe::kFixedPathOff);
         if (fixed_off) {
             // The previous block's commit was joined above: nothing reads the old contents any more.
             auto old = std::make_unique<RetiredRecorders>();
@@ -1756,6 +1757,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         const bool rebase_acct = cfg_.rebase_acct_random ? rebase_acct_arm(block.header.number) : cfg_.rebase_acct;
         if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
         state.set_rebase_acct(rebase_acct);
+        if (!rebase_acct) probe::hit(probe::kRebaseOff);
         // --loop-code-ref: the block's arm, before its first code read; random draws by the number.
         const bool loop_code_ref = cfg_.loop_code_ref_random ? loop_code_ref_arm(block.header.number) : cfg_.loop_code_ref;
         if (cfg_.loop_code_ref || cfg_.loop_code_ref_random) out.loop_code_ref_arm = loop_code_ref;
@@ -1999,6 +2001,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                                                                                 : silkworm::ReuseTable::Mode::kShadow);
             // --log-detail (§1.7.2): the awaited-capture figures, and which transactions the
             // pool had stamped (the engine API's marks for this block; null elsewhere).
+            if (cfg_.reuse_mode != 2) probe::hit(probe::kReuseShadow);
             reuse_table->pool_stamped = pool_stamped;
             reuse_table->rebase_acct = rebase_acct;  // the state's arm, for the capture commit
             reuse_table->enable_race_meter();
@@ -2967,6 +2970,8 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             folds_cfg.stor_meter = true;
             folds_cfg.account_min_updates = cfg_.account_fold_min_updates;
             folds_cfg.account_fold_deletes = cfg_.acct_fold_deletes;
+            if (!acct_fold_on) probe::hit(probe::kAcctFoldOff);
+            else if (!cfg_.acct_fold_deletes) probe::hit(probe::kAcctDelsOff);
             folds_cfg.account_wrong_root = cfg_.test_hooks != nullptr && cfg_.test_hooks->account_fold_wrong_root;
             // --root-writes-only: the workers copy no nodes and the merge replays none;
             // the witness gets them from the after-reply check.

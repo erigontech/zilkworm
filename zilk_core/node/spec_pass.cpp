@@ -929,6 +929,9 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         if (cfg.spec_race_serial_random) out.srace_arm = reuse_table->serial_race;
         if (cfg.pass_ahead_random) out.pa_arm = pass_ahead_for(cfg, block.header.number);
         reuse_table->per_field = cfg.reuse_per_field;
+        if (!spec_race) probe::hit(probe::kRaceOff);
+        else if (!reuse_table->serial_race) probe::hit(probe::kSerialRaceOff);
+        if (!cfg.reuse_per_field) probe::hit(probe::kPerFieldOff);
     }
     // Shared warming has a worker wait for the others to finish publishing, so every worker must be able to
     // run at once: none may wait for a pool thread that a waiting one holds. The pool is built from the
@@ -1104,6 +1107,12 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             out.us.respec.mode = 1;
             (void)launch_respec(run);
             const bool pa = reuse_table->serial_race && pass_ahead_for(cfg, block.header.number);
+            if (!(late_sweep_for(cfg, block.header.number) && spec_race)) probe::hit(probe::kLateSweepOff);
+            if (!map3_async) probe::hit(probe::kMap3Off);
+            if (!fed_defer) probe::hit(probe::kFedOff);
+            if (!pa) probe::hit(probe::kPassAheadOff);
+            if (job_gas_used_for(cfg, block.header.number)) probe::hit(probe::kJobGasUsed);
+            if (cfg.respec_rounds < 3) probe::hit(probe::kRoundsLt3);
             if (pa) {
                 reuse_table->enable_ahead();
                 reuse_table->pa_armed = pa;
