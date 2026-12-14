@@ -444,7 +444,7 @@ class FlatCache {
     //! off, untagged or being changed.
     Reader reader(Src src = Src::kBlock) noexcept;
 
-    //! --pool-fill-keep: a pool round's fill survives epoch moves of commits that did not write its key. Off: dropped.
+    //! A pool round's fill survives epoch moves of commits that did not write its key (off: dropped).
     void set_keep_pool_fills(bool on) noexcept { keep_pool_fills_.store(on); }
 
     //! Brings the cache to the head `ws` committed. Call only after the block's
@@ -862,7 +862,7 @@ class FlatCache {
         }
     }
 
-    //! Shard lock held. Whether the fill may go in: its epoch is current, or (pool source, --pool-fill-keep) every commit since
+    //! Shard lock held. Whether the fill may go in: its epoch is current, or (pool source, keeping fills) every commit since
     //! the reader's epoch left the key alone. `key`/`addr`: the fill's hashes for the write log (null: a code body, which
     //! is content-addressed and never stale). `stale` is set when the epoch had moved. Counts the refusals.
     template <typename Shard>

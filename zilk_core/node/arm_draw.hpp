@@ -38,12 +38,10 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kScoutSalt, 0x61c8864680b583ebull) \
     X(kScoutBudgetSalt, 0x2545f4914f6cd917ull) \
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
-    X(kReadMemoSalt, 0x3a8f05c5d1b7e94dull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
-    X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
     X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
 Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
@@ -66,7 +64,6 @@ static_assert(arm_draw_detail::salts_distinct(), "two arms share a salt");
 
 //! --respec-late-sweep random: the block's arm (1 = sweep kept going).
 inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
-inline bool read_memo_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kReadMemoSalt) & 1) != 0; }
 //! --exec-start-cap random: the block's index into the levels (its own coin, independent of the other arms).
 inline uint64_t exec_start_cap_arm(uint64_t block_number, uint64_t n) noexcept {
     return splitmix64(block_number ^ kExecStartCapSalt) % n;
@@ -99,10 +96,6 @@ inline bool scout_budget_arm(uint64_t block_number) noexcept {
 //! --warm-reads random: the block's arm (1 = the read-only keys warm after the reply).
 inline bool warm_reads_late_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kWarmReadsSalt) & 1) != 0;
-}
-//! --precompile-cache random: the block's arm (1 = cache used).
-inline bool precompile_cache_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kPrecompileCacheSalt) & 1) != 0;
 }
 inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kPassAheadSalt) & 1) != 0; }
 //! --sweep-in-wait random: the block's arm (1 = the plan's sweep prepares the published captures in the barrier's wait).

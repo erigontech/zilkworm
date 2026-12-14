@@ -247,6 +247,7 @@ struct RetiredFlag {
     const char* why;       // one line: what the node does now
     const char* removed_in;  // the commit that removed it (12-10 rows); nullptr for the older rows
     bool refuse{false};    // the behaviour is gone whatever the value: any use exits 2
+    bool bare_ok{false};   // the old spelling could leave the value out (a switch that later took an optional on|off)
 };
 constexpr RetiredFlag kRetiredFlags[] = {
     {"--spec-pcore-lane", "0", nullptr, "the P-core lane was measured neutral and removed"},
@@ -327,7 +328,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--state-cache-gb", nullptr, nullptr,
      "--node-cache-mb and --flat-cache-mb set the caches: the both-at-once spelling is removed", nullptr, true},
     {"--sender-batch-hash", "off", nullptr, "the batched sender hash was never measured at block level and is removed"},
-    {"--mdbx-fifo", nullptr, nullptr, "LIFO reclaim is the only mode (--mdbx-lifo)", nullptr, true},
+    {"--mdbx-fifo", nullptr, nullptr, "LIFO reclaim is the only mode", nullptr, true},
     {"--mdbx-writemap", nullptr, nullptr, "the MDBX_WRITEMAP experiment is removed", nullptr, true},
     {"--mdbx-nordahead", nullptr, nullptr, "the MDBX_NORDAHEAD experiment is removed", nullptr, true},
     {"--sync-commit", nullptr, nullptr, "the commit is always on the background thread (Config::async_commit's test hook stays)",
@@ -425,6 +426,25 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--fold-warm", "on,off,random", nullptr,
      "the prefetch always leaves a covered account's written slots out until its early fold has read them; "
      "WIN on both nodes"},
+    // Fold P5b (2026-12-14): the cache / db fold-on flags; each value is the record's. The Config members stay
+    // as test hooks, so the booleans accept every spelling the old rigs and arm files used.
+    {"--pool-fill-keep", "on,off", nullptr,
+     "a pool round's flat-cache fills always survive commits that did not write them (on; poolfill on the VALID line)"},
+    {"--cache-targeted-unwind", "on,off", nullptr,
+     "an unwind always brings back the keys the rolled-back blocks' undo records name and drops nothing else "
+     "(on); a collection that gave up or a cache tagged off the old head still drops that cache whole"},
+    {"--shared-code-cache", "on,off", nullptr,
+     "one code-analysis cache for every EVM, across blocks and threads, is always on", nullptr, false, true},
+    {"--read-memo", "on,off,random", nullptr,
+     "the engine always reads the block's speculative worker answers before the flat cache (on); "
+     "a re-run, an overlay block and a closed memo still read the cache"},
+    {"--precompile-cache", "on,off,random", nullptr,
+     "a precompile call priced >= 50000 is always answered from the process-wide cache (on); a re-run "
+     "bypasses it and a re-run after a hit clears it"},
+    {"--precompile-cache-min-gas", "#", nullptr, "the precompile cache's price floor is the record's 50000"},
+    {"--mdbx-lifo", nullptr, nullptr,
+     "LIFO reclaim is always on (the record's; without it the mean was +5.8%)"},
+    {"--mdbx-augment-limit", "#", nullptr, "the free-list scan window is the record's 1048576 pages"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -654,22 +674,6 @@ void usage() {
         "                         before (default off). Measured 2026-11-27 with\n"
         "                         the other hot-state flags on (below): +3.4 ms per\n"
         "                         payload median; off stays the default\n"
-        "  --pool-fill-keep <on|off>\n"
-        "                         a txpool pre-execution round's flat-cache fills\n"
-        "                         are kept when a commit moved the cache's epoch\n"
-        "                         mid-round, for the keys that commit did not write\n"
-        "                         (it was dropped whole); needs --flat-cache-mb.\n"
-        "                         on (the default); poolfill on the VALID line\n"
-        "                         counts the fills either way\n"
-        "  --cache-targeted-unwind <on|off>\n"
-        "                         an unwind or a reorg brings the keys the rolled-\n"
-        "                         back blocks' undo records name back to what the\n"
-        "                         database is restored to, and drops nothing else,\n"
-        "                         instead of dropping both caches whole. on (the\n"
-        "                         default); cache_targeted_unwind on the log says\n"
-        "                         what one did. Measured 2026-11-27 with the\n"
-        "                         flags above on: +3.4 ms per payload median; off\n"
-        "                         stays the default\n"
         "  --parallel-folds <n>   fold the storage tries of a block on <n> helper\n"
         "                         threads instead of one after another (default 8;\n"
         "                         0 = off); the state root, the write set and the witness\n"
@@ -767,10 +771,6 @@ void usage() {
         "                         making at most <n> us (default 1000), and 6 times that in all\n"
         "                         for a block, then executes the transaction itself; one that no\n"
         "                         thread has started is not waited for\n"
-        "  --read-memo <on|off|random>\n"
-        "                         the engine reads the block's speculative workers' backend\n"
-        "                         answers (a lock-free table, same snapshot only) before the shared\n"
-        "                         flat cache (default on; off turns it off; random: a draw per block)\n"
         "  --respec-late-sweep <on|off|random>\n"
         "                         with the race, keep the plan's sweep going after the cap\n"
         "                         (default on): a first capture that publishes late is predicted\n"
@@ -920,20 +920,11 @@ void usage() {
         "                         What the code read exactly (BALANCE, SELFBALANCE,\n"
         "                         a SELFDESTRUCT's recipient) is still exact. on (the\n"
         "                         default; bare --reuse-per-field = on)\n"
-        "  --shared-code-cache [on|off]  one code-analysis cache for every EVM, across\n"
-        "                         blocks and threads (default on; off: per block)\n"
         "  --reuse-speculation <off|shadow|on>\n"
         "                         keep the speculative pass's per-transaction\n"
         "                         results; shadow validates and compares them\n"
         "                         against the real execution, on applies them\n"
         "                         (default on)\n"
-        "  --mdbx-augment-limit <pages>\n"
-        "                         how far mdbx scans its free list for a contiguous\n"
-        "                         run before growing the file (default 1048576;\n"
-        "                         0 = mdbx's own, 1/3 of the database)\n"
-        "  --mdbx-lifo            reclaim newest-freed pages first (MDBX_LIFORECLAIM), the\n"
-        "                         default; with a small augment limit this skirts a damaged\n"
-        "                         GC record, but leaks space on a healthy file\n"
         "  --mdbx-sync-every <n>  a steady point (mdbx_env_sync) every n committed\n"
         "                         blocks, so a power loss costs at most n blocks\n"
         "                         behind the last one replied VALID (default 8;\n"
@@ -972,14 +963,6 @@ void usage() {
         "                         (default 0: every miss a placeholder, v1); random per block\n"
         "                         0 or 16, VALID line scout_budget 0/16, us.parts\n"
         "                         scout_budget_reads\n"
-        "  --precompile-cache <on|off|random>\n"
-        "                         a precompile call priced >= --precompile-cache-min-gas is\n"
-        "                         answered from a process-wide cache keyed by its exact input\n"
-        "                         (16 shards, 4096 entries, FIFO); off on a block's re-run. Default on;\n"
-        "                         random per block, VALID line pcache 0/1, us.parts\n"
-        "                         pcache_hits/hit_gas/stores (the block's share)\n"
-        "  --precompile-cache-min-gas <n>\n"
-        "                         its price floor, n >= 1 (default 50000)\n"
         "  --absent-filter <off|on|verify>\n"
         "                         a bloom filter over the store's flat keys: a\n"
         "                         flat-cache miss it answers absent skips the mdbx\n"
@@ -1012,11 +995,8 @@ void usage() {
         "when it is merely ignored.\n"
         "\n"
         "Flags not listed with a default keep their old one: --engine-cpu\n"
-        "(machine-specific), --cache-persist (a path), --shared-code-cache,\n"
-        "--prefetch-skip-warmed (pending\n"
-        "measurement) and the store-layout flags\n"
-        "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes,\n"
-        "--verify-stub-reads).\n"
+        "(machine-specific), --cache-persist (a path) and the store-layout flags\n"
+        "(--retention, --extent-dir, --stub-storage-leaves, --no-hash-nodes).\n"
         "\n"
         "No TLS. The Engine API is expected on loopback; put a terminator in\n"
         "front of it if it must not be.\n");
@@ -1064,7 +1044,7 @@ int main(int argc, char** argv) {
     bool respec_late_sweep_given = false;
     bool respec_late_sweep_random = false;  // --respec-late-sweep random
     bool sweep_in_wait = node_defaults::kSweepInWait, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
-    bool read_memo = node_defaults::kReadMemo, read_memo_random = false;  // --read-memo: on by default; an explicit off turns it off
+    bool read_memo = node_defaults::kReadMemo;  // test hook: the node always reads the worker answers first (fold P5b)
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
     bool map3_async_given = false;
     bool map3_async_random = false;  // --map3-async random
@@ -1101,9 +1081,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool fold_warm = node_defaults::kFoldWarm;  // test hook: the node always warms a started fold's slots (fold P5a)
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
-    bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // --cache-targeted-unwind: an unwind restores the keys it names
-    bool cache_targeted_unwind_given = false;
-    bool pool_fill_keep = node_defaults::kPoolFillKeep;  // --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write them
+    bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // test hook: the node always unwinds targeted (fold P5b)
+    bool pool_fill_keep = node_defaults::kPoolFillKeep;  // test hook: the node always keeps a pool round's fills (fold P5b)
     uint32_t exec_start_cap_us = 0;      // --exec-start-cap-us (0 is a value: no wait)
     bool exec_start_cap_us_given = false;
     std::optional<CapMode> exec_start_cap;  // --exec-start-cap fixed|random|adapt|adapt-ab
@@ -1116,17 +1095,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool front_overlap = node_defaults::kFrontOverlap;          // --front-overlap: the payload's decode, hash and senders beside the engine thread
     bool payload_scan_random = false;   // --payload-scan random: each newPayload request draws scan or parse
     bool payload_scan = node_defaults::kPayloadScan;  // --payload-scan: strict newPayload scan streaming txs to the front pass
-    bool shared_code_cache = node_defaults::kSharedCodeCache;  // --shared-code-cache
     bool reuse_per_field = node_defaults::kReusePerField;        // --reuse-per-field: compare a field only where the transaction observed it
     int engine_cpu = -1;
-    // mdbx defaults. --mdbx-lifo and a small --mdbx-augment-limit were the
-    // workaround for a damaged GC record (2026-10-14/15); on a healthy file
-    // they stop free pages from being reused and the file grew 16 GB/h.
-    // 1 M pages (4 GB of free pages per allocation scan): measured on the
-    // rebuilt file 2026-10-15 -- commits 1.1 s -> 0.2 s against mdbx's own
-    // limit (1/3 of the database), file growth 0.13 GB over 30 blocks.
-    size_t mdbx_augment_limit = 1u << 20;
-    bool mdbx_lifo = node_defaults::kMdbxLifo;
     // A steady point every this many committed blocks (HostDb::Options::sync_every,
     // recipe §6.2): a power loss costs at most this many blocks behind the last
     // one replied VALID. 0 = no periodic sync (today's behaviour without the flag).
@@ -1140,8 +1110,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool code_readahead = node_defaults::kCodeReadahead;  // test hook: the node always readsaheads code (fold P5a)
     bool chain_warm = node_defaults::kChainWarm;  // test hook: the node always warms chains (fold P5a)
     bool nocap_ahead = node_defaults::kNocapAhead;  // test hook: the node always walks ahead (fold P5a)
-    bool precompile_cache = node_defaults::kPrecompileCache, precompile_cache_random = false;  // --precompile-cache
-    uint64_t precompile_cache_min_gas = 50'000;
+    bool precompile_cache = node_defaults::kPrecompileCache;  // test hook: the node always caches precompiles (fold P5b)
     auto absent_filter = node_defaults::kAbsentFilter;  // --absent-filter off|on|verify
     std::string warm_record;  // --warm-record <dir>; empty = off
     bool txpool_on = true;
@@ -1275,19 +1244,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             // In MiB, and shifted into bytes below: past this the shift wraps.
             if (!num("--flat-cache-mb", flat_cache_mb, 0, std::numeric_limits<size_t>::max() >> 20)) return 2;
         }
-        else if (a == "--pool-fill-keep") {
-            const std::string v = next("--pool-fill-keep");
-            if (v == "on") pool_fill_keep = true;
-            else if (v == "off") pool_fill_keep = false;
-            else { std::fprintf(stderr, "--pool-fill-keep: on or off\n"); return 2; }
-        }
-        else if (a == "--cache-targeted-unwind") {
-            const std::string v = next("--cache-targeted-unwind");
-            if (v == "on") cache_targeted_unwind = true;
-            else if (v == "off") cache_targeted_unwind = false;
-            else { std::fprintf(stderr, "--cache-targeted-unwind: on or off\n"); return 2; }
-            cache_targeted_unwind_given = true;
-        }
         else if (a == "--log-level") {
             const std::string v = next("--log-level");
             if (v == "info") log_level = 0;
@@ -1320,15 +1276,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 return 2;
             }
         }
-        else if (a == "--precompile-cache") {
-            const auto k = parse_knob(next("--precompile-cache"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--precompile-cache: on, off or random\n"); return 2; }
-            precompile_cache = *k == Knob::On;
-            precompile_cache_random = *k == Knob::Random;
-        }
-        else if (a == "--precompile-cache-min-gas") {
-            if (!num("--precompile-cache-min-gas", precompile_cache_min_gas, 1, kAnyValue)) return 2;
-        }
         else if (a == "--absent-filter") {
             const std::string v = next("--absent-filter");
             using M = AbsenceFilter::Mode;
@@ -1343,8 +1290,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--bal") record_bal = BlockPipeline::Config::Bal::kOn;
         else if (a == "--no-bal") record_bal = BlockPipeline::Config::Bal::kOff;
         else if (a == "--txpool-max") { if (!num("--txpool-max", txpool_max, 0, kAnyValue)) return 2; }
-        else if (a == "--mdbx-augment-limit") { if (!num("--mdbx-augment-limit", mdbx_augment_limit, 0, kAnyValue)) return 2; }
-        else if (a == "--mdbx-lifo") mdbx_lifo = true;
         else if (a == "--mdbx-sync-every") { if (!num("--mdbx-sync-every", mdbx_sync_every, 0, kAnyValue)) return 2; }
         else if (a == "--respec") {
             const std::string v = next("--respec");
@@ -1358,12 +1303,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             respec_threads_given = true;
         }
         else if (a == "--respec-wait-us") { if (!num("--respec-wait-us", respec_wait_us, 0, 1000000)) return 2; }
-        else if (a == "--read-memo") {
-            const auto k = parse_knob(next("--read-memo"), true);
-            if (!k) { std::fprintf(stderr, "--read-memo: on, off or random\n"); return 2; }
-            read_memo = *k == Knob::On;
-            read_memo_random = *k == Knob::Random;
-        }
         else if (a == "--respec-late-sweep") {
             const std::string v = next("--respec-late-sweep");
             const auto k = parse_knob(v, true);
@@ -1480,12 +1419,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             if (!num("--engine-cpu", n, 0, kMaxCpu)) return 2;
             engine_cpu = static_cast<int>(n);
         }
-        else if (a == "--shared-code-cache") {
-            // Bare = on (the old switch); an on|off value rides when given.
-            shared_code_cache = true;
-            if (i + 1 < argc && (std::string_view{argv[i + 1]} == "on" || std::string_view{argv[i + 1]} == "off"))
-                shared_code_cache = std::string_view{argv[++i]} == "on";
-        }
         else if (a == "--reuse-speculation") {
             const std::string v = next("--reuse-speculation");
             if (v == "off") reuse_mode = 0;
@@ -1526,15 +1459,20 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 return 2;
             }
             if (r->accepted != nullptr) {
-                const std::string v = next(r->name);
-                if (!retired_accepts(*r, v)) {
-                    const std::string in = r->removed_in == nullptr ? std::string{} : std::string{" in "} + r->removed_in;
-                    std::fprintf(stderr, "%s was removed%s (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
-                                 in.c_str(), r->why, retired_accepted_text(*r).c_str(),
-                                 r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(), v.c_str());
-                    return 2;
+                const bool bare = r->bare_ok && (i + 1 >= argc || std::string_view{argv[i + 1]}.starts_with("--"));
+                if (bare) {
+                    std::fprintf(stderr, "warning: %s is ignored: %s\n", r->name, r->why);
+                } else {
+                    const std::string v = next(r->name);
+                    if (!retired_accepts(*r, v)) {
+                        const std::string in = r->removed_in == nullptr ? std::string{} : std::string{" in "} + r->removed_in;
+                        std::fprintf(stderr, "%s was removed%s (%s); only '%s'%s is still accepted, got '%s'\n", r->name,
+                                     in.c_str(), r->why, retired_accepted_text(*r).c_str(),
+                                     r->also == nullptr ? "" : (std::string{"' or '"} + r->also).c_str(), v.c_str());
+                        return 2;
+                    }
+                    std::fprintf(stderr, "warning: %s %s is ignored: %s\n", r->name, v.c_str(), r->why);
                 }
-                std::fprintf(stderr, "warning: %s %s is ignored: %s\n", r->name, v.c_str(), r->why);
             } else {
                 std::fprintf(stderr, "warning: %s is ignored: %s\n", r->name, r->why);
             }
@@ -1698,10 +1636,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     }
     // Where --root-writes-only can act at all: a deferred, emitted witness.
     const bool rwo_live = witness_defer && emit_witness;
-    if (cache_targeted_unwind_given && cache_targeted_unwind && flat_cache_mb == 0 && node_cache_mb == 0) {
-        warn("--cache-targeted-unwind has no effect without --node-cache-mb or --flat-cache-mb, "
-             "the caches it spares");
-    }
     // The re-speculation needs the captures of every worker before the serial pass starts (it predicts with
     // the same comparisons the serial pass makes).
     const bool respec_active = respec && respec_threads > 0 && reuse_mode != 0;
@@ -1849,7 +1783,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
              "every block (--catchup-commit-batch is 1): nothing pends, so the bound never fires");
     }
     parallel_folds_setting().store(parallel_folds);
-    silkworm::set_shared_code_cache(shared_code_cache);
+    silkworm::set_shared_code_cache(node_defaults::kSharedCodeCache);
 #ifdef __linux__
     if (engine_cpu >= 0 && !can_pin_to_any({static_cast<unsigned>(engine_cpu)})) {
         std::fprintf(stderr, "--engine-cpu %d: this process cannot be pinned to that CPU (not present, offline "
@@ -1915,7 +1849,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.sweep_in_wait = sweep_in_wait;
     pc.sweep_in_wait_random = sweep_in_wait_random;
     pc.read_memo = read_memo;
-    pc.read_memo_random = read_memo_random;
     const auto knob_or = [](std::optional<Knob> k, bool dflt) { return k.value_or(dflt ? Knob::On : Knob::Off); };
     pc.note_after_reply = knob_or(note_after_reply, node_defaults::kNoteAfterReply) == Knob::On;
     pc.note_after_reply_random = note_after_reply == Knob::Random;
@@ -1975,8 +1908,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.chain_warm = chain_warm;
     pc.nocap_ahead = nocap_ahead;
     pc.precompile_cache = precompile_cache;
-    pc.precompile_cache_random = precompile_cache_random;
-    pc.precompile_cache_min_gas = precompile_cache_min_gas;
     pc.warm_reads_late = warm_reads_late;
     pc.warm_reads_random = warm_reads_random;
     pc.absent_filter = absent_filter;
@@ -2012,7 +1943,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("catchup_commit_mem_bytes", pc.catchup_commit_mem_bytes);
         pr("chain_warm", pc.chain_warm);
         pr("nocap_ahead", pc.nocap_ahead);
-        pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
+        pr("precompile_cache", pc.precompile_cache);
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("code_readahead", pc.code_readahead);
@@ -2027,7 +1958,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("fold_warm", pc.fold_warm);
         pr("front_overlap", pc.front_overlap);
         pr("map3_async", pc.map3_async + 2 * pc.map3_async_random);
-        pr("mdbx_lifo", mdbx_lifo);
+        pr("mdbx_lifo", node_defaults::kMdbxLifo);
         pr("mdbx_sync_every", mdbx_sync_every);
         pr("note_after_reply", pc.note_after_reply + 2 * pc.note_after_reply_random);
         pr("p4_certain", pc.p4_certain);
@@ -2040,7 +1971,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("prefetch_skip_warmed", pc.prefetch_skip_warmed);
         pr("prefetch_threads", pc.prefetch_threads);
         pr("prewarm_threads", pc.prewarm_threads);
-        pr("read_memo", pc.read_memo + 2 * pc.read_memo_random);
+        pr("read_memo", pc.read_memo);
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
@@ -2052,7 +1983,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("reuse_mode", pc.reuse_mode);
         pr("reuse_per_field", pc.reuse_per_field);
         pr("root_writes_only", pc.root_writes_only);
-        pr("shared_code_cache", shared_code_cache);
+        pr("shared_code_cache", node_defaults::kSharedCodeCache);
         pr("shared_node_cache_bytes", pc.shared_node_cache_bytes);
         pr("spec_race", pc.spec_race);
         pr("spec_race_reexec_max_gas", pc.spec_race_reexec_max_gas);
@@ -2091,8 +2022,9 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     // sets in one transaction, several MB per block: the same room a range
     // apply asks for, so its dirty pages stay in memory until the commit.
     if (catchup_commit_batch >= 2) dbo.dirty_pages_limit = 4u << 20;
-    dbo.rp_augment_limit = mdbx_augment_limit;
-    dbo.lifo_reclaim = mdbx_lifo;
+    // LIFO reclaim with a 1 Mi-page (4 GiB) augment window: the damaged-GC workaround of 2026-10 (commits 1.1 s -> 0.2 s, growth 0.13 GB over 30 blocks).
+    dbo.rp_augment_limit = 1u << 20;
+    dbo.lifo_reclaim = node_defaults::kMdbxLifo;
     dbo.sync_every = mdbx_sync_every;
 #ifdef ZILK_BN254_MCL
     if (!silkworm::bn254_mcl::init()) {

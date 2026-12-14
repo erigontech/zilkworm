@@ -516,8 +516,7 @@ class HostDb {
     //! With `records` given, each block's undo record is copied into it as it is
     //! decoded, head first -- the keys the blocks being rolled back changed.
     //! The cross-block caches use this to bring exactly those keys back to the
-    //! values the database is restored to, instead of dropping everything
-    //! (--cache-targeted-unwind). The records are the caller's to free. A
+    //! values the database is restored to, instead of dropping everything. The records are the caller's to free. A
     //! collection that ran out of memory mid-way is not an error -- the unwind
     //! goes on -- but it leaves the vector short of the whole rollback, which
     //! the caller must treat as no records at all; the head the unwind started

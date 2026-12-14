@@ -112,7 +112,7 @@ struct Outcome {
         uint32_t nocap_ahead_reads{0}, nocap_ahead_us{0};
         //! --nocap-ahead: the workers' CPU inside walks (us), and what the pass's end waited for them (us).
         uint32_t nocap_ahead_cpu_us{0}, nocap_ahead_stop_us{0};
-        //! --precompile-cache: the block's share of calls answered from the cache, their gas, results stored.
+        //! The block's share of the precompile calls answered from the cache, their gas, results stored.
         uint32_t pcache_hits{0}, pcache_hit_gas{0}, pcache_stores{0};
         //! --nocap-ahead: walks that went wide (a call loop), and walks dropped narrow.
         uint32_t nocap_ahead_wide{0}, nocap_ahead_cut{0};
@@ -406,7 +406,7 @@ struct Outcome {
         uint32_t np_n{0}, np_ran{0}, np_mf{0}, np_cold_us{0}, np_db_n{0};
     } poolsplit;
     //! what the pool rounds' flat-cache fills came to since the previous VALID line, by table
-    //! (account, slot, code): landed, dropped by the epoch check, kept past an epoch move (--pool-fill-keep), refused
+    //! (account, slot, code): landed, dropped by the epoch check, kept past an epoch move, refused
     //! past one, already held; and `hit`, the pool-filled entries a block read for the first time (reads saved).
     //! Docs: docs/host-exec/valid-line.md.
     struct PoolFill {
@@ -478,9 +478,7 @@ struct Outcome {
     std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     std::optional<bool> late_sweep_arm;
-    //! The block's --read-memo random arm; unset otherwise.
-    std::optional<bool> read_memo_arm;
-    //! --read-memo: the engine's reads the block memo answered; the workers' entries in it.
+    //! The engine's reads the block memo answered; the workers' entries in it.
     uint32_t memo_hits{0}, memo_puts{0};
     //! The block's --spec-race-serial random arm; unset otherwise.
     std::optional<bool> srace_arm;
@@ -508,7 +506,7 @@ struct Outcome {
     std::optional<bool> chain_warm_arm;
     //! The block's --nocap-ahead arm when the flag is on or random and the block has a reuse table; unset otherwise.
     std::optional<bool> nocap_ahead_arm;
-    //! The block's --precompile-cache arm when the flag is on or random; unset otherwise.
+    //! The block's precompile-cache arm (0 on a re-run); unset when the cache is off.
     std::optional<bool> pcache_arm;
     std::optional<bool> sweep_in_wait_arm;  //!< --sweep-in-wait off|on|random: 1 = the block's captures were prepared in the wait
     //! The block's --warm-reads arm when the flag is late or random (1 = the read-only paths warm after the reply); unset

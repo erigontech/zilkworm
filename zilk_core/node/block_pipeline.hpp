@@ -265,10 +265,8 @@ class BlockPipeline {
         //! too. Needs --respec and a speculative pass. Random: per block, VALID line
         //! sweep_in_wait 0/1, us.parts respec_sw_wait_txs/respec_sw_wait_us.
         bool sweep_in_wait{false}, sweep_in_wait_random{false};
-        //! --read-memo: the engine reads the block's worker answers (BlockReadMemo) before the flat cache.
-        bool read_memo{false};
-        //! --read-memo random: each block draws on/off (a hash of its number); the VALID line says which (read_memo).
-        bool read_memo_random{false};
+        //! Read the block's worker answers (BlockReadMemo) before the flat cache.
+        bool read_memo{false};  // test hook: the node always reads them (fold P5b)
         //! --note-after-reply: the engine API's post-execute bookkeeping (the probe, the notes, the pool's
         //! settled mark, the VALID line) runs after the reply has gone out. random: each block draws.
         bool note_after_reply{false};
@@ -321,13 +319,12 @@ class BlockPipeline {
         //! commit updates it from the block's write set. 0 (the default) turns it off
         //! and leaves every read as it was.
         size_t flat_cache_bytes{0};
-        //! --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write their key. Off: dropped.
-        bool pool_fill_keep{false};
         //! H1: an unwind or a reorg leaves the cross-block caches alone except
         //! for the keys the rolled-back blocks' undo records name, which are
-        //! brought back to what the database is restored to. Off by default:
-        //! both caches are dropped whole (today's behaviour).
+        //! brought back to what the database is restored to. Off: both caches
+        //! are dropped whole (the fallback the tests compare against).
         bool cache_targeted_unwind{false};
+        bool pool_fill_keep{false};  // test hook: the node always keeps a pool round's fills (fold P5b)
         //! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from CapAdapt's
         //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
         //! fixed 2000 us control): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
@@ -550,10 +547,10 @@ class BlockPipeline {
         bool nocap_ahead{false};  // test hook: the node always walks ahead (fold P5a)
         unsigned nocap_ahead_threads{16};
         uint64_t nocap_ahead_min_gas{1'000'000};
-        //! --precompile-cache: precompile calls priced >= precompile_cache_min_gas answered by input across blocks
-        //! (core/crypto/precompile_cache.hpp). Off on a re-run; a re-run that follows a hit clears it. Random: per block, VALID line `pcache`.
-        bool precompile_cache{false}, precompile_cache_random{false};
-        uint64_t precompile_cache_min_gas{50'000};
+        //! Precompile calls priced >= precompile_cache_min_gas answered by input across blocks
+        //! (core/crypto/precompile_cache.hpp); off on a re-run, and a re-run that follows a hit clears it.
+        bool precompile_cache{false};  // test hook: the node always caches precompiles (fold P5b)
+        uint64_t precompile_cache_min_gas{50'000};  // the record's price floor
         //! A walk is run by one shared worker until it has queued this many call frames (a loop of calls), then by
         //! all of them; a walk still narrow after NocapAhead::kNarrowJobs frames is dropped. 0: wide from the start.
         uint32_t nocap_ahead_wide_at{32};
@@ -752,7 +749,7 @@ class BlockPipeline {
     //! it with whatever head the database then has.
     void invalidate_shared_nodes() { shared_nodes_.invalidate(); }
 
-    //! Whether the targeted unwind is on (--cache-targeted-unwind): the engine
+    //! Whether the targeted unwind is on: the engine
     //! collects the undo records of the blocks it rolls back and hands them
     //! here, and the caches are brought back to the head the unwind leaves
     //! instead of dropped whole.
@@ -1076,7 +1073,7 @@ class BlockPipeline {
     //! executing_block_ names the block execute() is running, so a different payload's dispatch does not
     //! take the readers from it.
     std::unique_ptr<CertainPrefetch> certain_;
-    std::unique_ptr<BlockReadMemo> read_memo_;  //!< --read-memo (null off)
+    std::unique_ptr<BlockReadMemo> read_memo_;  //!< null off
     CapAdapt cap_adapt_;  //!< --exec-start-cap adapt: the per-(gas bucket, level) scores, carried across blocks
     //! --spec-scout auto: ScoutAuto::pack of the state scout_auto_step keeps over the blocks so far.
     std::atomic<uint64_t> scout_auto_{0};

@@ -29,7 +29,7 @@ namespace zilkworm::host {
 
 //! --parallel-folds N: helper threads for one block's storage folds. 0, the default,
 //! folds them one after another on the engine thread. Set once from the command line,
-//! before the pipeline runs, like --shared-code-cache.
+//! before the pipeline runs, like the shared code cache.
 inline std::atomic<unsigned>& parallel_folds_setting() noexcept {
     static std::atomic<unsigned> n{0};
     return n;
