@@ -8,6 +8,7 @@
 //! is SpecPass's member order now.
 
 #include <zilk_core/node/db_trace.hpp>   // --db-trace roles
+#include <zilk_core/node/fold_probe.hpp>
 #include <zilk_core/node/spec_pass.hpp>
 
 #include <algorithm>
@@ -1059,6 +1060,7 @@ void SpecPass::arm_nocap() {
 }
 
 silkworm::RespecRun* SpecPass::respec_plan() {
+    if (reuse_table && !respec_enabled(cfg)) probe::hit(probe::kRespecOff);
     if (reuse_table && respec_enabled(cfg)) {
         // The race plans on what has published, so it does not wait for
         // the workers here. Without it the re-speculation runs only once
@@ -1088,6 +1090,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;
             if (cfg.respec_job_gas_random) out.job_gas_arm = job_gas_used_for(cfg, block.header.number);
             if (!respec) {  // no --respec: the whole plan here, as always
+                probe::hit(probe::kRespecLate);
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
                               late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
                 respec->set_job_gas_by_used(job_gas_used_for(cfg, block.header.number));
@@ -1118,6 +1121,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
                 reuse_table->disable_rounds();
                 respec.reset();
             }
+            probe::hit(probe::kRespecSkip);
             out.us.respec.mode = 2;
             return nullptr;
         }

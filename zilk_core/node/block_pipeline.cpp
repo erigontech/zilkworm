@@ -49,6 +49,7 @@
 #include <zilk_core/node/np_scan.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/early_fold.hpp>
+#include <zilk_core/node/fold_probe.hpp>
 #include <zilk_core/node/pipeline_util.hpp>  // leave_engine_cpu, the major-fault readers, lower_io_priority
 #include <zilk_core/node/db_trace.hpp>
 #include <zilk_core/node/pool_fold.hpp>
@@ -1868,6 +1869,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.us.front = static_cast<uint32_t>(std::max<int64_t>(0, front->wall_us()));
             if (cfg_.p4_certain || cfg_.p4_certain_random) out.certain_arm = front->certain();
         } else if (block.transactions.size() >= 2) {
+            probe::hit(probe::kNoFront);
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
             std::atomic<size_t> next{0};
@@ -2007,6 +2009,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 backend.set_cold_keys(&reuse_table->cover);
             }
         }
+        if (!reuse_table) probe::hit(probe::kNoTable);
         auto& warm_queue = held->warm_queue;  // engaged when the warming is shared (SpecPass::launch)
         auto& spec_chains = held->spec_chains;
         if (speculate) {
@@ -2132,6 +2135,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.us.early_fold_mode = 1;
             }
         }
+        if (!early) probe::hit(probe::kEarlyOff);
         const auto t_ins0 = clock::now();
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
         const auto t_ins1 = clock::now();
@@ -2614,6 +2618,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         // and the fold can change any of the three conditions: the recorder's node
         // notes are what over_budget reads, and with the flag on the fold makes none.
         const bool root_writes_only = plan.root_writes_only && !recorder_.over_budget();
+        if (!root_writes_only) probe::hit(probe::kRootFull);
         if (bal_on) {
             bal_job.emplace();
             auto work = [this, job = &*bal_job] {
@@ -2948,6 +2953,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         ClassMeter k_fold;
         const unsigned fold_threads =
             no_reuse_once_ ? 0u : std::min(parallel_folds_setting().load(), pool_threads_->size());
+        if (fold_threads == 0) probe::hit(probe::kFoldSerial);
         ::silkworm::cmd::state_transition::ParallelFolds folds_cfg;
         // --parallel-account-fold: the account trie's fold on the same workers (dev/parallel_folds.hpp).
         const bool acct_fold_on = cfg_.parallel_account_fold;
@@ -3397,6 +3403,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             if (!root_writes_only) silkworm::rlp::encode(deferred_block_rlp, block);
             out.us.wit_defer = 1;
         } else if (cfg_.emit_witness && !recorder_.over_budget()) {
+            probe::hit(probe::kWitPre);
             Bytes genesis_rlp;
             Bytes block_rlp;
             silkworm::rlp::encode(genesis_rlp, cfg_.genesis);
