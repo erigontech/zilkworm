@@ -4130,7 +4130,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
         REQUIRE(j.contains("wset"));
         const auto& w = j["wset"];
         CHECK(w["keys"].get<uint64_t>() >= w["elig"].get<uint64_t>());
-        CHECK(w["elig"].get<uint64_t>() == w["skip_ok"].get<uint64_t>() + w["disagree"].get<uint64_t>());
+        CHECK(w["skip_ok"].get<uint64_t>() <= w["elig"].get<uint64_t>());  // both scaled from the sampled checks
         CHECK(w["disagree"].get<uint64_t>() == 0);
     }
     CHECK(p["ser_loop"].get<uint64_t>() <= p["ser_block"].get<uint64_t>());

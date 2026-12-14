@@ -568,6 +568,7 @@ Captures speculate(const MemBackend& backend, const Scenario& sc, const Block& b
 
 std::unique_ptr<ReuseTable> table_of(const Captures& caps, Mode mode, bool publish = true) {
     auto table = std::make_unique<ReuseTable>(caps.size(), mode);
+    table->ser.wset.sample = 1;  // every check looks up every key: the shadow's counts are exact
     for (size_t i = 0; i < caps.size(); ++i) {
         if (!caps[i]) continue;
         table->slot(i) = *caps[i];
@@ -715,6 +716,7 @@ struct Pass {
                                    // from the table's build and published by a thread during the pass, so the
                                    // sweep kept going really has revisits -- it stands on each until it comes
     bool job_gas_used{false};
+    uint32_t wset_sample{1};  // the written-set shadow's sampling (the node's is 8)
 };
 
 //! The result of a block whose every transaction ran (what is left to fail is the sealing of an
@@ -816,7 +818,8 @@ void check_meter(const Pass& pass, const Block& block, const Captures& caps, con
     // The written-set shadow sees every key the loops ask for; an eligible key held or disagreed.
     const SerialStats::Wset& w = s.wset;
     expect("wset keys", w.keys, uint64_t{s.keys[BackendReads::kAccount]} + s.keys[BackendReads::kSlot] + s.keys[BackendReads::kCode]);
-    expect("wset eligible", w.elig, uint64_t{w.skip_ok} + w.disagree);
+    expect("wset sampled eligible", w.s_elig, uint64_t{w.skip_ok} + w.s_disagree);
+    if (w.sample == 1) expect("wset sampled keys", w.s_keys, w.keys);
     at_most("wset round disagreements", w.disagree_r, w.disagree);
     if (!pass.tamper && w.disagree != 0) {
         out.add("meter: wset disagreements " + std::to_string(w.disagree) + " (" + std::to_string(w.disagree_r) +
@@ -921,6 +924,7 @@ std::vector<Verdict> check_all(const Scenario& sc, const std::vector<Pass>& pass
         // pass withholds a scattered subset, for a thread to publish beside the pass.
         const bool hold_late = passes[p].late_hold;
         const auto table = table_of(caps, passes[p].mode, !hold_late);
+        table->ser.wset.sample = passes[p].wset_sample;
         std::vector<size_t> late_held;  // the first captures a thread publishes during the pass (Pass::late_hold)
         if (hold_late) {
             for (size_t i = 0; i < caps.size(); ++i) {
@@ -2363,8 +2367,8 @@ TEST_CASE("Reuse: a check that fails in its slot loop charges the loops it went 
     CHECK(s[SerialStats::kCode].first[BackendReads::kCode] == 1);  // the counter's code, replayed by tx0's check
     // Written-set shadow: tx1's failing slot was written by tx0, so the rule would not have skipped it.
     CHECK(s.wset.disagree == 0);
-    CHECK(s.wset.elig == s.wset.skip_ok);
-    CHECK(s.wset.elig < s.wset.keys);
+    CHECK(s.wset.s_elig == s.wset.skip_ok);
+    CHECK(s.wset.s_elig < s.wset.keys);
 }
 
 TEST_CASE("Reuse: the written-set shadow counts an unwritten key whose compare fails", "[execution][reuse][directed][meter]") {
@@ -2379,7 +2383,22 @@ TEST_CASE("Reuse: the written-set shadow counts an unwritten key whose compare f
     CHECK(v.stats.conflict == 2);
     CHECK(v.ser.wset.disagree == 1);
     CHECK(v.ser.wset.disagree_r == 0);
-    CHECK(v.ser.wset.elig == v.ser.wset.skip_ok + 1);
+    CHECK(v.ser.wset.s_elig == v.ser.wset.skip_ok + 1);
+}
+
+TEST_CASE("Reuse: the written-set shadow's disagreement count is exact on unsampled checks", "[execution][reuse][directed][meter]") {
+    const Scenario sc = slot_conflict_case();
+    // tx1's capture claims its sender's nonce was 77: nothing wrote that account, and its check (the second) is unsampled.
+    const Verdict v = check(sc, Pass{.tamper = [](Captures& caps) {
+                                         for (auto& r : caps[1]->accounts)
+                                             if (r.addr == addr_of(30) && r.value) r.value->nonce = 77;
+                                     },
+                                     .wset_sample = 2});
+    REQUIRE_FALSE(v.skipped);
+    CHECK(v.ser.wset.disagree == 1);
+    CHECK(v.ser.wset.s_disagree == 0);
+    CHECK(v.ser.wset.first_tx == 1);
+    CHECK(v.ser.wset.first_kind == 'A');
 }
 
 //! tx0 sets the gate's slot 0; tx1 writes slot 1 only while slot 0 is 0; tx2 copies slot 1 to slot 2.

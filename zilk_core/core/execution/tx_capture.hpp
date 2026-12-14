@@ -305,25 +305,26 @@ struct alignas(64) SerialStats {
     //! Keys the checks asked the state for, by kind: the loops' iterations, a failing check's up to the observation that
     //! failed. A key the state already held cost no backend read (`first` counts those that did).
     uint32_t keys[BackendReads::kKinds]{};
-    //! Written-set shadow (replan-1214 4.1 step 0): a key is eligible iff no applied tx < i (nor a block-start system
-    //! call) wrote it. disagree = eligible yet its compare failed; *_r = second/third/pass-ahead checks; code = no compare.
-    //! Timing is sampled (1 check / apply in kSample): *_ns are the sampled checks' and applies' own, scaled on output.
+    //! Written-set shadow (replan-1214 4.1 step 0): a key is eligible iff its capture read the parent (not in
+    //! TxCapture::wset_dirty) and no applied tx < i (nor a block-start system call) wrote it. disagree (exact, every check)
+    //! = eligible yet its compare failed; *_r = second/third/pass-ahead checks; code = no compare. One check in `sample`
+    //! looks up every key (s_*) and times the eligible stretches (*_ns): elig, skip_ok and the us are scaled from those.
     struct Wset {
-        static constexpr uint32_t kSample = 16;
-        uint32_t keys{0}, elig{0}, skip_ok{0}, disagree{0}, disagree_r{0}, edges{0};
-        uint32_t checks{0}, s_keys{0}, s_elig{0}, applies{0}, s_applies{0}, s_post{0};
+        uint32_t sample{8};
+        uint32_t keys{0}, disagree{0}, disagree_r{0};
+        uint32_t checks{0}, s_keys{0}, s_elig{0}, skip_ok{0}, s_disagree{0}, edges{0}, applies{0}, s_applies{0}, s_post{0};
         uint64_t elig_ns{0}, r_ns{0}, code_ns{0}, pre_ns{0}, note_ns{0}, clk_ns{0}, clear_ns{0};
-        static uint64_t scale(uint64_t ns, uint64_t all, uint64_t sampled) noexcept {
-            return sampled != 0 ? ns * all / sampled : 0;
+        static uint64_t scale(uint64_t v, uint64_t all, uint64_t sampled) noexcept {
+            return sampled != 0 ? v * all / sampled : 0;
         }
-        uint64_t elig_est() const noexcept { return scale(elig_ns, elig, s_elig); }
-        uint64_t r_est() const noexcept { return scale(r_ns, elig, s_elig); }
-        uint64_t code_est() const noexcept { return scale(code_ns, elig, s_elig); }
-        //! lookups (a timed check's post-pass per key x all keys) + the sampled checks' clock reads + set updates + clear
-        uint64_t own_est() const noexcept {
-            return scale(pre_ns, keys, s_keys) + clk_ns + scale(note_ns, applies, s_applies) + clear_ns;
-        }
-        uint32_t first_tx{UINT32_MAX};  //!< the first disagreement: tx index, 'A'/'S', address
+        uint64_t elig_est() const noexcept { return scale(s_elig, keys, s_keys); }
+        uint64_t skip_ok_est() const noexcept { return scale(skip_ok, keys, s_keys); }
+        uint64_t elig_us_est() const noexcept { return scale(elig_ns, keys, s_keys); }
+        uint64_t r_est() const noexcept { return scale(r_ns, keys, s_keys); }
+        uint64_t code_est() const noexcept { return scale(code_ns, keys, s_keys); }
+        //! lookups (sampled checks' own + their pricing post-pass) + clock reads + set updates + clear
+        uint64_t own_est() const noexcept { return 2 * pre_ns + clk_ns + scale(note_ns, applies, s_applies) + clear_ns; }
+        uint32_t first_tx{UINT32_MAX};  //!< the first disagreement: tx index, 'A'/'S', address, slot key
         char first_kind{0};
         evmc::address first_addr{};
         evmc::bytes32 first_key{};
