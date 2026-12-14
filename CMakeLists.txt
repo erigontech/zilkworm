@@ -388,9 +388,7 @@ if(BUILD_TESTING)
       zilk_core/node/ancestor_cache_test.cpp
       zilk_core/node/reaper_test.cpp
       zilk_core/node/commit_runner_test.cpp
-      zilk_core/node/fill_warm_test.cpp
       zilk_core/node/warm_recorder_test.cpp
-      zilk_core/node/warm_refill_test.cpp
       zilk_core/node/print_test.cpp
       # Not a node test, but ReuseTable and the host backend port exist only in this configuration.
       zilk_core/core/execution/reuse_test.cpp

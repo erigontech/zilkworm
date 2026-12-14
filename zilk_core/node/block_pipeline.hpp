@@ -39,7 +39,6 @@
 #include <zilk_core/node/certain_prefetch.hpp>
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/front_pass.hpp>
-#include <zilk_core/node/mem_pressure.hpp>
 #include <zilk_core/node/memory_budget.hpp>
 #include <zilk_core/node/thread_pool.hpp>
 #include <zilk_core/node/txpool.hpp>
@@ -48,9 +47,7 @@
 #include <zilk_core/node/fault_attrib.hpp>   // the fa meter (plan 4 item 7)
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/reaper.hpp>
-#include <zilk_core/node/fill_warm.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
-#include <zilk_core/node/warm_refill.hpp>
 #include <zilk_core/node/witness_recorder.hpp>
 #include <zilk_core/node/witness_store.hpp>
 
@@ -324,14 +321,6 @@ class BlockPipeline {
         //! commit updates it from the block's write set. 0 (the default) turns it off
         //! and leaves every read as it was.
         size_t flat_cache_bytes{0};
-        //! H1: the block's written rows and nodes go into the cross-block caches
-        //! at VALID -- when the block is answered -- instead of only when its
-        //! commit lands (80-130 ms later on the live node), so the next block
-        //! reads them hot. The caches' tags move at VALID; a commit that fails
-        //! leaves the tag wrong and the next refresh_head() drops the caches,
-        //! as it always did on a failed commit. Off by default: apply() at the
-        //! commit is today's behaviour.
-        bool cache_write_through{false};
         //! --pool-fill-keep: a pool round's flat-cache fills survive commits that did not write their key. Off: dropped.
         bool pool_fill_keep{false};
         //! H1: an unwind or a reorg leaves the cross-block caches alone except
@@ -339,15 +328,6 @@ class BlockPipeline {
         //! brought back to what the database is restored to. Off by default:
         //! both caches are dropped whole (today's behaviour).
         bool cache_targeted_unwind{false};
-        //! The eviction policy of both caches: kClock (the default, second
-        //! chance per shard) or kS3Fifo (a probation queue of a tenth, a main
-        //! queue, two-bit counters; a key seen once leaves through probation).
-        CachePolicy cache_policy{CachePolicy::kClock};
-        //! The share of the slot table and of the trie-node cache that one
-        //! storage contract may hold; beyond it, that owner's own oldest
-        //! entries go first. Percent of the cache's own budget; 0 (the
-        //! default) = no cap, today's behaviour. The account trie is exempt.
-        size_t cache_owner_cap_pct{0};
         //! --exec-start-cap: fixed (the ms/us/choices cap, today's behaviour), random (a uniform draw from CapAdapt's
         //! levels per block), adapt (a level learned per gas bucket), adapt-ab (per block either adapt's level or the
         //! fixed cap): CapMode and the choice in cap_adapt.hpp. All but fixed leave cap_arm/cap_level/cap_bucket.
@@ -422,19 +402,9 @@ class BlockPipeline {
         //! reads the pool adds between blocks. About what the 7 s / 2 s schedule
         //! already spends (4 rounds of 256).
         size_t pool_prewarm_budget{1024};
-        //! --pool-warm-rank first: rank a sender by its first cold transaction's effective tip, not the best in its chain.
-        bool pool_warm_rank_first{false};
-        //! --pool-warm-sender-cap n: pre-execute at most n transactions of one sender per head (0 = its whole chain).
-        uint32_t pool_warm_sender_cap{0};
-        //! --pool-warm-gas-mult x: stop a head's pre-execution once the transactions it selected declare x times the
-        //! head's gas limit (0 = no cap; also off until the first block has given the gas limit).
-        double pool_warm_gas_mult{0};
         //! --pool-warm-max-age n: leave out of pre-execution a transaction older than n heads since
         //! the pool added it (0 = no cap; the pool keeps it).
         uint32_t pool_warm_max_age{0};
-        //! --mem-pressure-adapt on: read the cgroup once per block (not only with --log-detail) and keep
-        //! the pressure figures on the VALID line (mem_pressure.hpp).
-        bool mem_pressure_adapt{false};
         //! Config::pool_warm_dump (10): at a head whose prewarm budget ran out, print what the rounds selected
         //! (pool_warm_dump.hpp), at most once per n heads, and at the next head which of it left the pool.
         uint32_t pool_warm_dump{10};
@@ -452,20 +422,6 @@ class BlockPipeline {
         double warm_record_halflife{300};      //!< --warm-record-halflife, blocks
         uint64_t warm_record_snapshot_s{600};   //!< --warm-record-snapshot-s, 0 = at stop only
         uint64_t warm_record_ahead_max{kWarmRecordAheadMax};  //!< --warm-record-ahead-max, blocks
-        //! --warm-refill on: at start, fill the in-process flat cache from the warm record's
-        //! ranked keys (warm_refill.hpp); replaces the warm record's page-cache rewarm.
-        bool warm_refill{false};
-        unsigned warm_refill_threads{8};       //!< --warm-refill-threads (the design: 8 on A, 4 on B)
-        uint64_t warm_refill_pressure{AbsentPacer::kPressurePerSec};  //!< cgroup reclaim pages/s that pause it
-        bool warm_refill_slot_window{false};   //!< --warm-refill-slot-window (node B): reads only in the slot's quiet part
-        uint64_t warm_refill_paths{0};         //!< --warm-refill-paths on: top-tier keys whose paths a cold node cache walks
-        //! --fill-warm on: a low-priority thread reads contract code into the page
-        //! cache while the container has headroom (fill_warm.hpp). Off: no thread.
-        bool fill_warm{false};
-        uint64_t fill_warm_free_bytes{3ull << 30};  //!< --fill-warm-free-gib: memory.max - memory.current the fill keeps
-        double fill_warm_mibps{8};                 //!< --fill-warm-mibps: code bytes a second the fill reads; 0 off
-        double fill_warm_psi{5};                   //!< --fill-warm-psi: cgroup io.pressure "some avg10" backoff, percent
-        uint64_t fill_warm_max_bytes{2ull << 30};  //!< --fill-warm-max-gib: bytes the fill may read; 0 unbounded
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -508,12 +464,6 @@ class BlockPipeline {
         //! while the kernel reports memory-pressure stalls.
         bool catchup_commit_mem_auto{false};
         //! The pool's sender pass (the parallel_for before the speculative
-        //! pre-execution) hashes each transaction's signing RLP in a 4-way
-        //! batch of equal-length lanes (Transaction::recover_senders) instead
-        //! of the per-transaction scalar sender() call (--sender-batch-hash).
-        //! Not measured at block level, so it is off by default; off is the
-        //! per-transaction claiming the pass always ran.
-        bool sender_batch_hash{false};
         //! Free what a block held (its state, its node cache, its reuse table, ...) on a background
         //! thread once the block has been answered VALID, instead of before execute() returns
         //! (reaper.hpp; ~4 ms of every block on mainnet). A block that is not answered VALID, one that
@@ -560,19 +510,11 @@ class BlockPipeline {
         //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. Random: per
         //! block, VALID line fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
         bool fold_warm{false}, fold_warm_random{false};
-        //! --warm-yield: from the prefetch stage's start until its join (the launcher's) the shared warming takes no new path:
-        //! each warm thread finishes the path in hand and returns, so the payload's prefetch reads are not issued behind warm
-        //! reads on a slow drive; the paths not warmed are counted, not walked (the prefetch walks what the payload needs).
-        //! Random: per block, VALID line warm_yield, meters us.parts warm_yield_us/_jobs/_bypass. Needs shared warming
-        //! (a speculated block) and the prefetch.
-        bool warm_yield{false}, warm_yield_random{false};
         //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):
         //! both before the reply, as one queue did. late: the read-only queue waits and is drained after the reply, before
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
         //! warm_late_keys/us.
         bool warm_reads_late{false}, warm_reads_random{false};
-        //! --p4-double-read (TEMP meter): the serial pass's flat-cache hits are looked up twice (us.parts dbl_*).
-        bool p4_double_read{false};
         //! --rebase-acct: the account path's DB-answered probes sit in the flat stores (probe_slots.hpp) instead
         //! of the nested per-address containers; random: per block, by the number, and the VALID line says which.
         bool rebase_acct{false}, rebase_acct_random{false};
@@ -645,14 +587,8 @@ class BlockPipeline {
     //! The VALID line's "warmrec" object with its leading comma; empty with --warm-record off.
     std::string warmrec_json() { return warm_rec_ ? warm_rec_->json() : std::string{}; }
     WarmRecorder* warm_rec_for_test() noexcept { return warm_rec_.get(); }
-    //! The VALID line's "fill" object with its leading comma; empty with --fill-warm off.
-    std::string fill_json() const;
-    FillWarm* fill_warm_for_test() noexcept { return fill_warm_.get(); }
     //! The engine API calls this once the pool has dropped a VALID block's transactions (Config::pool_warm_dump reads it).
     void note_pool_settled(uint64_t head) noexcept { pool_settled_.store(head, std::memory_order_release); }
-    //! The VALID line's "pressure" object with its leading comma; empty with --mem-pressure-adapt off.
-    std::string pressure_json() const;
-    const MemPressure& mem_pressure() const noexcept { return pressure_; }
 
     //! A payload in flight: entered at its arrival (engine_api, before the decode)
     //! and in execute(), left when it is answered. The warmer and pick() poll busy_.
@@ -661,11 +597,6 @@ class BlockPipeline {
     }
     void busy_leave() noexcept {
         if (busy_depth_.fetch_sub(1) == 1) {
-            if (cfg_.warm_refill) {  // the reply: --warm-refill-slot-window opens after it
-                reply_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::system_clock::now().time_since_epoch()).count(),
-                                std::memory_order_relaxed);
-            }
             busy_.store(false);
             if (busy_depth_.load() > 0) busy_.store(true);  // an enter raced this leave
         }
@@ -845,15 +776,6 @@ class BlockPipeline {
     void caches_unwound(const std::vector<UndoRecord>& records, uint64_t old_number,
                         const evmc::bytes32& old_hash);
 
-    //! The write-through at VALID (Config::cache_write_through): the block's
-    //! written rows and nodes go into the caches as the block is answered,
-    //! before the commit, and the tags move to its head.
-    void caches_write_through(const BlockWriteSet& ws) {
-        if (!cfg_.cache_write_through) return;
-        flat_cache_.write_through(ws);
-        shared_nodes_.write_through_nodes(ws);
-    }
-
     //! The shared node cache across a restart (--cache-persist; cache_persist.hpp).
     //! A dump is one file per head, tagged with the head the cache was built at;
     //! a load takes the file of the head this pipeline is at, and only if every
@@ -891,19 +813,6 @@ class BlockPipeline {
     //! head for this one's.
     SharedNodesIo dump_flat_cache(const std::filesystem::path& dir);
 
-    //! --warm-refill: starts the record-driven refill of the flat cache (warm_refill.hpp).
-    //! After load_flat_cache(), so the skip-if-held rule sees what the dump loaded (`dump_loaded`
-    //! is that load's ok: a same-head dump whose load failed is still walked for its keys); before
-    //! the engine serves a payload. Refused with a catch-up batch's overlay: a refill
-    //! reads mdbx directly, which the overlay's unlanded rows are not in.
-    //! `node_dump_dir`/`node_dump_loaded`: the same for the node cache's dump (positions of another head re-read).
-    void start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded,
-                           const std::filesystem::path& node_dump_dir = {}, bool node_dump_loaded = false);
-    WarmRefill* warm_refill_for_test() const noexcept { return warm_refill_.get(); }
-    //! The refill's overlay gate: true = no refill read (and a start defers its readers).
-    bool refill_overlay_held() const noexcept {
-        return batch_.active() && (!overlay_quiet_.load(std::memory_order_acquire) || batch_.holds_rows());
-    }
 
     //! What load_shared_nodes() did, for the VALID line and the log.
     const SharedNodesIo& shared_nodes_load() const noexcept { return shared_nodes_load_; }
@@ -976,9 +885,7 @@ class BlockPipeline {
     HostDb& db_;
     Config cfg_;
     std::unique_ptr<WarmRecorder> warm_rec_;  //!< --warm-record; early: the reader threads that feed it go first
-    std::unique_ptr<WarmRefill> warm_refill_;  //!< --warm-refill; started after the flat dump loaded, stopped first
     std::atomic<bool> overlay_quiet_{true};  //!< no batched catch-up block since the last drained per-block start
-    std::unique_ptr<FillWarm> fill_warm_;     //!< --fill-warm; beside it, stopped before the store's readers go
     bool no_reuse_once_{false};  //!< set for the re-run after a failed reuse
     evmc::bytes32 mismatch_dumped_{};  //!< the block whose failed root is already in mismatch_dir
     //! Z6M_DEBUG_FOLD set to anything but empty or "0" at construction: the
@@ -1003,7 +910,6 @@ class BlockPipeline {
     //! The head block's base fee (low 64 bits, ample for mainnet), for the
     //! pool's estimate of what the next block can include.
     std::atomic<uint64_t> head_base_fee_lo_{0};
-    std::atomic<uint64_t> head_gas_limit_{0};
     std::atomic<uint64_t> pool_settled_{0};  //!< the newest head whose included transactions the pool has dropped
     //! Written by the engine thread and by unwind / apply_diff (refresh_head),
     //! one at a time under the engine's mutex; read by those, by the pool
@@ -1146,13 +1052,11 @@ class BlockPipeline {
     std::vector<std::pair<int, uint64_t>> rd_prev_;  //!< run delay per tid at the last take_refault (refault_mu_)
     RunDelayReader rd_reader_;  //!< refault_mu_
     FaMeter fa_meter_;  //!< plan 4 item 7's fa window, engine thread
-    mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's pressure_json reader, on any thread
-    MemPressure pressure_;  //!< fed by take_refault()
+    mutable std::mutex refault_mu_;  //!< the take_refault writer and the line's refault reader, on any thread
     bool pool_kick_{false};
     std::atomic<bool> stop_{false};
     //! A payload in flight, and the enters not yet left (guards nest).
     std::atomic<bool> busy_{false};
-    std::atomic<int64_t> reply_ms_{0};  //!< unix ms of the last reply (--warm-refill)
     std::atomic<bool> executing_{false};
     std::atomic<bool> pool_round_{false};  // a pool pre-execution round runs: the hot warmer yields to it  // inside execute() only: the pool prewarm's stop signal
     std::atomic<int> busy_depth_{0};

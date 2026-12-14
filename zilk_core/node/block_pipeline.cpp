@@ -526,14 +526,8 @@ void fit_reader_budget(const HostDb& db, BlockPipeline::Config& cfg) {
 BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
     : db_{db},
       cfg_{std::move(cfg)},
-      shared_nodes_{cfg_.shared_node_cache_bytes, cfg_.cache_policy,
-                    cfg_.cache_owner_cap_pct * cfg_.shared_node_cache_bytes / 100},
-      // The cap is a share of the slot table -- the only flat table it bounds
-      // -- not of the whole flat budget, which the slots hold half of: 20
-      // would have been a fortieth of the table, twice the help's fifth.
-      flat_cache_{cfg_.flat_cache_bytes, cfg_.cache_policy,
-                  cfg_.cache_owner_cap_pct * (cfg_.flat_cache_bytes * FlatCache::kSlotPercent / 100) /
-                      100} {
+      shared_nodes_{cfg_.shared_node_cache_bytes},
+      flat_cache_{cfg_.flat_cache_bytes} {
     flat_cache_.set_keep_pool_fills(cfg_.pool_fill_keep);
     // Batch mode reads its ancestors out of the window (the headers of blocks
     // the database does not hold exist only there); with the cache off, the
@@ -725,8 +719,6 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             db_, WarmRecorder::Config{.dir = cfg_.warm_record, .budget_bytes = cfg_.warm_record_bytes,
                                       .threads = cfg_.warm_record_threads, .halflife_blocks = cfg_.warm_record_halflife,
                                       .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu,
-                                      .page_rewarm = !cfg_.warm_refill,  // the refill replaces the page rewarm
-                                      .track_writes = cfg_.warm_refill,
                                       .record_ahead_max = cfg_.warm_record_ahead_max},
             &busy_, &pool_round_);
         const auto l = warm_rec_->start();
@@ -737,58 +729,9 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
                     ",\"budget_mib\":" + std::to_string(l.budget >> 20) + ",\"ms\":" + std::to_string(l.ms) +
                     ",\"why\":\"" + dbtrace::json_escape(l.why) + "\"}");
     }
-    if (cfg_.fill_warm) {
-        std::vector<evmc::bytes32> recorded;
-        if (warm_rec_) recorded = warm_rec_->code_keys();
-        std::string cursor;  // beside the warm record; without one there is nothing to resume
-        if (!cfg_.warm_record.empty())
-            cursor = (std::filesystem::path{cfg_.warm_record} / "fill.cursor").string();
-        const size_t n_recorded = recorded.size();
-        fill_warm_ = std::make_unique<FillWarm>(
-            db_, FillWarm::Config{.free_bytes = cfg_.fill_warm_free_bytes, .mibps = cfg_.fill_warm_mibps,
-                                    .psi_max10 = cfg_.fill_warm_psi, .max_bytes = cfg_.fill_warm_max_bytes,
-                                    .cursor_path = cursor, .engine_cpu = cfg_.engine_cpu},
-            &busy_, &pool_round_, std::move(recorded));
-        char mibps[24];
-        std::snprintf(mibps, sizeof mibps, "%.2f", cfg_.fill_warm_mibps);
-        sys_println(std::string{"{\"fillwarm\":\"start\",\"recorded\":"} + std::to_string(n_recorded) +
-                    ",\"free_mib\":" + std::to_string(cfg_.fill_warm_free_bytes >> 20) +
-                    ",\"mibps\":" + mibps +
-                    ",\"max_mib\":" + std::to_string(cfg_.fill_warm_max_bytes >> 20) +
-                    ",\"cursor\":\"" + dbtrace::json_escape(cursor) + "\"}");
-    }
 }
 
-void BlockPipeline::start_warm_refill(const std::filesystem::path& dump_dir, bool dump_loaded,
-                                      const std::filesystem::path& node_dump_dir, bool node_dump_loaded) {
-    if (!cfg_.warm_refill || warm_refill_ != nullptr) return;
-    if (!flat_cache_.enabled()) {
-        sys_println("{\"warmrefill\":\"off\",\"why\":\"flat cache off\"}");
-        return;
-    }
-    try {
-        warm_refill_ = std::make_unique<WarmRefill>(
-            db_, flat_cache_,
-            WarmRefill::Config{.record_dir = cfg_.warm_record, .dump_dir = dump_dir,
-                              .dump_loaded = dump_loaded, .record_ahead_max = cfg_.warm_record_ahead_max,
-                              .threads = cfg_.warm_refill_threads,
-                              .pressure_pages_per_s = cfg_.warm_refill_pressure,
-                              .engine_cpu = cfg_.engine_cpu,
-                              .nodes = shared_nodes_.enabled() ? &shared_nodes_ : nullptr,
-                              .node_dump_dir = node_dump_dir, .node_dump_loaded = node_dump_loaded,
-                              .paths_max = cfg_.warm_refill_paths,
-                              .slot_window = cfg_.warm_refill_slot_window,
-                              .reply_ms = &reply_ms_, .recorder = warm_rec_.get(),
-                              // A refill fill = mdbx at the flat tag: overlay empty (this gate, per chunk), txn head ==
-                              // tag at open (open_at_tag_), tag unmoved at the fill (the reader epoch, admit_locked).
-                              .overlay = [this] { return refill_overlay_held(); }},
-            &busy_, &pool_round_);
-        warm_refill_->start();
-    } catch (...) {
-        sys_println("{\"warmrefill\":\"start_failed\"}");
-        warm_refill_.reset();
-    }
-}
+
 
 bool BlockPipeline::load_cap_adapt(const std::filesystem::path& file, std::string& why) {
     return cap_adapt_.load(file, why);
@@ -799,8 +742,6 @@ bool BlockPipeline::save_cap_adapt(const std::filesystem::path& file, std::strin
 }
 
 BlockPipeline::~BlockPipeline() {
-    warm_refill_.reset();  // joins its readers before the cache and the store they read go
-    fill_warm_.reset();  // joins its thread and persists the cursor before anything it reads goes
     certain_.reset();  // joins the certain readers before the cache and the store they read go away
     if (absent_thread_.joinable()) {
         absent_stop_.store(true);
@@ -856,10 +797,6 @@ void BlockPipeline::set_txpool(TxPool* pool) {
     if (pool_ != nullptr && !pool_thread_.joinable()) {
         pool_thread_ = std::thread([this] { pool_loop_(); });
     }
-}
-
-std::string BlockPipeline::fill_json() const {
-    return fill_warm_ ? fill_warm_->json() : std::string{};
 }
 
 void BlockPipeline::absent_loop_(const std::filesystem::path& file) noexcept {
@@ -993,15 +930,6 @@ std::string BlockPipeline::absent_json() const {
     }
     s += "\"}";
     return s;
-}
-
-std::string BlockPipeline::pressure_json() const {
-    if (!cfg_.mem_pressure_adapt) return {};
-    std::lock_guard lk{refault_mu_};  // note() writes plain members; the reader takes the same lock
-    return std::string{",\"pressure\":{\"on\":"} + (pressure_.active() ? "1" : "0") +
-           ",\"blocks\":" + std::to_string(pressure_.blocks()) + ",\"blocks_on\":" + std::to_string(pressure_.blocks_on()) +
-           ",\"entered\":" + std::to_string(pressure_.entered()) +
-           ",\"rf_base\":" + std::to_string(static_cast<int64_t>(pressure_.baseline())) + "}";
 }
 
 std::optional<Bytes> BlockPipeline::witness(uint64_t block) const {
@@ -1469,10 +1397,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
     const BlockPlan plan = plan_block(cfg_, catchup, batch_.active());
     if (plan.on_overlay()) overlay_quiet_.store(false, std::memory_order_release);  // before its caches move
     if (warm_rec_) warm_rec_->set_height(block.header.number);
-    if (warm_refill_) {
-        warm_refill_->set_height(block.header.number);
-        warm_refill_->set_head_time(block.header.timestamp);
-    }
 #ifdef __linux__
     // Whichever thread runs the block is pinned for the call, and has its own
     // mask back after it. The pin used to stay for the thread's life, on the
@@ -1668,8 +1592,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             o.shared_node_entries = c.entries();
             o.shared_node_bytes = c.bytes();
             o.shared_node_evict = static_cast<size_t>(s1.evictions - s0.evictions);
-            o.shared_owner_evict = static_cast<size_t>(s1.owner_evictions - s0.owner_evictions);
-            o.shared_wt = s1.write_throughs;
             o.shared_targeted = s1.targeted;
         }
     } shared_stats{out, shared_nodes_, shared_nodes_.stats()};
@@ -1940,34 +1862,14 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             const unsigned nthreads = std::min<unsigned>(
                 pool_threads_->size(), std::min<unsigned>(24u, static_cast<unsigned>(block.transactions.size())));
             std::atomic<size_t> next{0};
-            if (cfg_.sender_batch_hash) {
-                pool_threads_->parallel_for(nthreads, [&](unsigned) {
-                    // --sender-batch-hash: the signing RLPs are hashed in
-                    // 4-way batches of equal-length lanes (the AVX2 keccak;
-                    // recover_senders hashes unequal lanes scalar), the
-                    // recoveries stay the scalar libsecp256k1 calls; each
-                    // thread claims a chunk of four at a time, and a chunk
-                    // whose senders the pool already stamped contributes less.
-                    for (;;) {
-                        const size_t i = next.fetch_add(4);
-                        if (i >= block.transactions.size()) break;
-                        const size_t n = std::min<size_t>(4, block.transactions.size() - i);
-                        silkworm::Transaction* txs[4];
-                        for (size_t k = 0; k < n; ++k) txs[k] = &block.transactions[i + k];
-                        silkworm::Transaction::recover_senders(txs, n);
-                    }
-                });
-            } else {
-                pool_threads_->parallel_for(nthreads, [&](unsigned) {
-                    // The default: one transaction per claim, one sender()
-                    // call each.
-                    for (;;) {
-                        const size_t i = next.fetch_add(1);
-                        if (i >= block.transactions.size()) break;
-                        (void)block.transactions[i].sender();
-                    }
-                });
-            }
+            pool_threads_->parallel_for(nthreads, [&](unsigned) {
+                // One transaction per claim, one sender() call each.
+                for (;;) {
+                    const size_t i = next.fetch_add(1);
+                    if (i >= block.transactions.size()) break;
+                    (void)block.transactions[i].sender();
+                }
+            });
         }
         const auto t_note = clock::now();
         out.us.senders = us_between(t_snd, t_note);
@@ -2217,12 +2119,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                 out.us.early_fold_mode = 1;
             }
         }
-        DoubleRead dbl;
-        if (cfg_.p4_double_read) backend.set_double_read(&dbl);
         const auto t_ins0 = clock::now();
         const auto err = chain.insert_block(block, /*check_state_root=*/false);
         const auto t_ins1 = clock::now();
-        backend.set_double_read(nullptr);
         chain.set_applied_observer(nullptr);
         backend.set_cold_keys(nullptr);  // Z6M_RACE_COVER: the runs above are the real run's; nothing after is
         if (early) early->finish_loop();
@@ -2237,9 +2136,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         out.us.xt_pre_us = us_between(t_run, t_ins0);
         out.us.xt_insert_us = us_between(t_ins0, t_ins1);
         out.us.xt_respec_us = us_between(t_ins1, t_stop1);
-        out.us.dbl_n = static_cast<uint32_t>(std::min<uint64_t>(dbl.n, UINT32_MAX));
-        out.us.dbl_first_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.first_ns / 1000, UINT32_MAX));
-        out.us.dbl_second_us = static_cast<uint32_t>(std::min<uint64_t>(dbl.second_ns / 1000, UINT32_MAX));
         if (race_cover_on() && reuse_table && !reuse_table->cover.keys.empty()) {
             // Z6M_RACE_COVER, off the clock and after the pass: each transaction whose real run read at least
             // 100 cold keys runs again as a placeholder scout on the block's pre-state, and the keys it touches
@@ -2738,32 +2634,7 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         dbtrace::mark(dbtrace::kMarkPrefetch);
         dbtrace::set_role_now(dbtrace::kRolePrefetch);
         out.majflt.serial = faults_between(mf_run, mf_pf);
-        // --warm-yield: from here to the launcher's join the warming takes no new path, so the payload's prefetch reads are
-        // not issued behind warm reads on a slow drive. Off the flag, nothing below runs (the workers' own queue is as it was).
-        const bool warm_yield =
-            (cfg_.warm_yield || (cfg_.warm_yield_random && warm_yield_arm(block.header.number))) && sp.shared_warm && warm_queue &&
-            cfg_.prefetch_threads > 1;  // no prefetch: nothing re-warms the cut paths
-        if ((cfg_.warm_yield || cfg_.warm_yield_random) && sp.shared_warm && cfg_.prefetch_threads > 1) out.warm_yield_arm = warm_yield;
-        struct YieldScope {  // the switch is cleared on every way out of the window
-            prefetch::WarmQueue* q{nullptr};
-            prefetch::WarmQueue* q_ro{nullptr};  // the read-only queue, only when this block warms it before the reply
-            ~YieldScope() {
-                if (q != nullptr) q->set_yield(false);
-                if (q_ro != nullptr) q_ro->set_yield(false);
-            }
-        } yield_scope{warm_yield ? &*warm_queue : nullptr,
-                       warm_yield && !sp.late_class && sp.warm_late ? &*sp.warm_late : nullptr};
-        if (yield_scope.q != nullptr) yield_scope.q->set_yield(true);
-        if (yield_scope.q_ro != nullptr) yield_scope.q_ro->set_yield(true);
         sp.join_launcher(root_writes_only);  // rwo: late_work warms the read-only paths the cut left, before its check
-        if (yield_scope.q != nullptr) {
-            yield_scope.q->set_yield(false);  // the join: the warming may go on (what it left is counted, not walked)
-            yield_scope.q = nullptr;
-        }
-        if (yield_scope.q_ro != nullptr) {
-            yield_scope.q_ro->set_yield(false);
-            yield_scope.q_ro = nullptr;
-        }
         // The workers' classes are complete here: the launcher has joined them (§1.7.1).
         // Relaxed loads of sums of relaxed adds; nothing copied with --log-detail off.
         {
@@ -2802,16 +2673,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.warm_tail = sm.tail_us;
             u.warm_width = sp.shared_warm ? sp.warm_width : 0u;
             u.warm_peak = sp.warm_peak.load();
-            if (sp.shared_warm && warm_queue) {
-                u.warm_yield_us = warm_queue->yield_us();
-                u.warm_yield_jobs = warm_queue->yield_jobs();
-                u.warm_yield_bypass = warm_queue->yield_bypass();
-                if (sp.warm_late) {  // the read-only queue's, 0 unless this block warmed it before the reply
-                    u.warm_yield_us += sp.warm_late->yield_us();
-                    u.warm_yield_jobs += sp.warm_late->yield_jobs();
-                    u.warm_yield_bypass += sp.warm_late->yield_bypass();
-                }
-            }
         }
         if (sp.t_launch1 != clock::time_point{}) {
             // The pass and how it went (Micros::spec_*). Each worker wrote its own slot and has been joined; the
@@ -3625,11 +3486,9 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             out.flat_entries = flat_cache_.entries();
             out.flat_bytes = flat_cache_.bytes();
             out.flat_evictions = static_cast<size_t>(fs.evictions - flat0.evictions);
-            out.flat_owner_evictions = static_cast<size_t>(fs.owner_evictions - flat0.owner_evictions);
             out.flat_wipes = fs.wipes;
             out.flat_clears = fs.clears;
             out.flat_targeted = fs.targeted;
-            out.flat_wt = fs.write_throughs;
             {
                 // Pool rounds run between blocks: the interval since the previous line is theirs and the next block's.
                 using FC = FlatCache;
@@ -3663,21 +3522,17 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
                             "},\"entries\":" + std::to_string(out.flat_entries) +
                             ",\"bytes\":" + std::to_string(out.flat_bytes) +
                             ",\"evict\":" + std::to_string(out.flat_evictions) +
-                            ",\"owner_evict\":" + std::to_string(out.flat_owner_evictions) +
-                            ",\"wt\":" + std::to_string(out.flat_wt) +
                             ",\"targeted\":" + std::to_string(out.flat_targeted) +
                             ",\"wipes\":" + std::to_string(out.flat_wipes) +
                             ",\"clears\":" + std::to_string(out.flat_clears) + "}}");
             }
         }
         head_base_fee_lo_.store(static_cast<uint64_t>(block.header.base_fee_per_gas.value_or(0)));
-        head_gas_limit_.store(block.header.gas_limit);
         set_head_(number, block.header.hash(), res.computed_root);
         // The write-through at VALID: the block's written rows and nodes go
         // into the caches now, while the answer is already decided and the
         // commit has not begun, so the next block reads them hot. The tags
         // move to this block's head; the commit-time apply() finds them there.
-        caches_write_through(ws);
 
         // Servable from VALID on, not from the commit: the RPC wants the witness
         // as soon as the block is valid. The commit path takes it back out if

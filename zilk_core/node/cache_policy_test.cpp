@@ -1,10 +1,9 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// The bounded-cache policies (cache_policy.hpp): S3-FIFO beside the clock, the
-// per-owner cap, the targeted unwind and the write-through at VALID, driven on
-// FlatCache and SharedNodeCache directly. The pipeline-level on/off byte
-// identity is flat_cache_test.cpp's.
+// The bounded caches' clock eviction and the targeted unwind, driven on FlatCache
+// and SharedNodeCache directly. The pipeline-level on/off byte identity is
+// flat_cache_test.cpp's.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -54,7 +53,7 @@ AccountRow row(uint64_t n) {
 }
 Bytes body(uint64_t n, size_t len) { return Bytes(len, static_cast<uint8_t>(n)); }
 
-//! A write set of the shape apply() and write_through() look at.
+//! A write set of the shape apply() looks at.
 BlockWriteSet make_ws(uint64_t number, const evmc::bytes32& block_hash, const evmc::bytes32& parent_hash) {
     BlockWriteSet ws{};
     ws.number = number;
@@ -68,8 +67,6 @@ BlockWriteSet make_ws(uint64_t number, const evmc::bytes32& block_hash, const ev
 struct TinyEntry {
     int v{0};
     bool used{true};
-    uint8_t freq{0};
-    uint8_t q{0};
     bool dead{false};
 };
 struct TinyCharge {
@@ -78,15 +75,8 @@ struct TinyCharge {
 struct IntHash {
     size_t operator()(const int& k) const noexcept { return static_cast<size_t>(k) * size_t{0x9E3779B97F4A7C15ull}; }
 };
-//! One owner per key: kOwnerAccountTrie (0) for keys under 100, owner 1 above.
-struct TinyOwner {
-    static uint64_t of(const int& k) noexcept { return k < 100 ? 0 : 1; }
-};
-
 using TinyMap =
-    flat_cache_detail::ClockMap<int, TinyEntry, TinyCharge, flat_cache_detail::NoObserver, void, IntHash>;
-using TinyOwnedMap = flat_cache_detail::ClockMap<int, TinyEntry, TinyCharge, flat_cache_detail::NoObserver,
-                                                 TinyOwner, IntHash>;
+    flat_cache_detail::ClockMap<int, TinyEntry, TinyCharge, flat_cache_detail::NoObserver, IntHash>;
 
 //! The entries every shard holds, by key.
 template <typename M>
@@ -115,10 +105,9 @@ bool holds(M& m, int k) {
 TEST_CASE("ClockMap by clock keeps a used entry through the budget it fits", "[node][cachepolicy]") {
     // One shard budget = 50 = five entries. All keys below are 0 mod 64: one
     // shard (std::hash<int> is the identity here).
-    TinyMap m{3200, {}, CachePolicy::kClock};
+    TinyMap m{3200, {}};
     auto& sh = m.shard_of(0);
     REQUIRE(m.shard_budget() == 50);
-    REQUIRE(m.policy() == CachePolicy::kClock);
     for (int k = 0; k <= 4; ++k) REQUIRE(m.insert_locked(sh, k * 64, TinyEntry{k}));
     REQUIRE(held(m).size() == 5);
     // A sixth evicts the front of the clock, after the pass has cleared every
@@ -131,89 +120,12 @@ TEST_CASE("ClockMap by clock keeps a used entry through the budget it fits", "[n
     CHECK(sh.evictions > 0);
 }
 
-TEST_CASE("ClockMap by s3fifo: a key seen once leaves through probation, a key seen twice stays",
-          "[node][cachepolicy]") {
-    TinyMap m{3200, {}, CachePolicy::kS3Fifo};
-    REQUIRE(m.policy() == CachePolicy::kS3Fifo);
-    auto& sh0 = m.shard_of(0);  // all keys below are 0 mod 64: one shard
-    // Two fresh entries: the first dies when the second is admitted, without
-    // anything being displaced.
-    REQUIRE(m.insert_locked(sh0, 0, TinyEntry{0}));
-    REQUIRE(m.insert_locked(sh0, 64, TinyEntry{1}));
-    CHECK(held(m) == std::vector<int>{64});
-    // A key seen twice is promoted to the main queue and survives fresh fills
-    // beside it.
-    REQUIRE(m.insert_locked(sh0, 0, TinyEntry{0}));
-    REQUIRE(holds(m, 0));
-    {
-        std::lock_guard lk{sh0.mu};
-        sh0.map.find(0)->second.freq = 2;  // seen twice
-    }
-    REQUIRE(m.insert_locked(sh0, 128, TinyEntry{2}));
-    CHECK(holds(m, 0));
-    CHECK(holds(m, 128));
-    REQUIRE(m.insert_locked(sh0, 192, TinyEntry{3}));
-    CHECK(holds(m, 0));  // the one-hit wonders leave, the promoted key stays
-    CHECK(holds(m, 192));
-    CHECK_FALSE(holds(m, 128));
-    CHECK(m.bytes() <= 50);
-    CHECK(m.entries() == held(m).size());
-}
-
-TEST_CASE("ClockMap by s3fifo keeps to its byte budget under a storm of fills", "[node][cachepolicy]") {
-    TinyMap m{3200, {}, CachePolicy::kS3Fifo};
-    auto& sh = m.shard_of(0);
-    for (int i = 0; i < 200; ++i) {
-        // a fill of a held key is no fill at all
-        (void)m.insert_locked(sh, (i % 40) * 64, TinyEntry{i});
-        CHECK(m.bytes() <= 50);
-    }
-    CHECK(held(m).size() <= 5);
-    CHECK(sh.evictions > 0);
-    CHECK(sh.fills == 200);
-}
-
-TEST_CASE("the per-owner cap takes one owner's own oldest entries first", "[node][cachepolicy]") {
-    // A fifth of a ten-entry shard: two entries of owner 1 per shard.
-    TinyOwnedMap m{6400, {}, CachePolicy::kClock, /*owner_cap_bytes=*/1280};
-    auto& sh = m.shard_of(1000);
-    REQUIRE(m.tracks_owners());
-    // The account trie's owner (0) is exempt: it holds what it holds.
-    for (int k = 0; k < 9; ++k) REQUIRE(m.insert_locked(sh, k, TinyEntry{k}));
-    CHECK(held(m).size() == 9);
-    CHECK(sh.owner_evictions == 0);
-    // Owner 1's entries beyond its share take their own oldest first, and the
-    // exempt entries survive them. All owner-1 keys land in one shard
-    // (100 mod 64), so its cap is the one that bites.
-    auto& sh1 = m.shard_of(100);
-    for (int i = 0; i < 40; ++i) (void)m.insert_locked(sh1, 100 + 64 * i, TinyEntry{i});
-    CHECK(sh1.owner_evictions > 0);
-    for (auto& s : m.shards()) {
-        std::lock_guard lk{s.mu};
-        size_t owner_bytes = 0;
-        for (const auto& [k, e] : s.map) {
-            if (e.dead) continue;
-            if (TinyOwner::of(k) == 1) owner_bytes += TinyCharge::of(k, e);
-        }
-        CHECK(owner_bytes <= 1280 / 64 + 10);  // a shard's share, plus the one arriving
-    }
-    size_t exempt_all = 0;
-    for (auto& s : m.shards()) {
-        std::lock_guard lk{s.mu};
-        for (const auto& [k, e] : s.map) {
-            if (!e.dead && TinyOwner::of(k) == 0) ++exempt_all;
-        }
-    }
-    CHECK(exempt_all == 9);  // the account trie lost nothing to the cap
-    CHECK(m.bytes() <= 6400);
-}
-
 TEST_CASE("the targeted unwind's dead shell keeps its queue spot, and the hand reclaims it",
           "[node][cachepolicy]") {
     // One shard budget = 50 = five entries; every key below is a multiple of
     // 64, so all of them land in the one shard.
     SECTION("by clock") {
-        TinyMap m{3200, {}, CachePolicy::kClock};
+        TinyMap m{3200, {}};
         auto& sh = m.shard_of(0);
         for (int k = 0; k < 5; ++k) REQUIRE(m.insert_locked(sh, k * 64, TinyEntry{k}));
         REQUIRE(held(m).size() == 5);
@@ -257,53 +169,6 @@ TEST_CASE("the targeted unwind's dead shell keeps its queue spot, and the hand r
             CHECK(sh.bytes <= 50);
         }
         CHECK_FALSE(holds(m, 2 * 64));
-    }
-    SECTION("by s3fifo") {
-        TinyMap m{3200, {}, CachePolicy::kS3Fifo};
-        auto& sh = m.shard_of(0);
-        REQUIRE(m.insert_locked(sh, 0, TinyEntry{0}));  // the first admission spares it (the hint)
-        REQUIRE(held(m) == std::vector<int>{0});
-        auto* node = [&] {
-            std::lock_guard lk{sh.mu};
-            return &*sh.map.find(0);
-        }();
-        REQUIRE(m.mark_dead_locked(sh, 0));
-        {
-            std::lock_guard lk{sh.mu};
-            CHECK(node->second.dead);
-            size_t spots = 0;
-            for (const auto* p : sh.small) spots += p == &*node;
-            CHECK(spots == 1);
-            CHECK(sh.small_bytes == 0);  // its bytes went when it died
-            CHECK(sh.bytes == 0);   // (m.bytes() locks)
-        }
-        // A revived probation entry is a queued probation entry: the drain
-        // collects it, and small_bytes says what the queue holds -- forever
-        // inflated otherwise.
-        REQUIRE(m.insert_locked(sh, 0, TinyEntry{0}, /*seed_freq=*/1));
-        {
-            std::lock_guard lk{sh.mu};
-            CHECK_FALSE(node->second.dead);
-            size_t spots = 0;
-            for (const auto* p : sh.small) spots += p == &*node;
-            CHECK(spots == 1);
-            CHECK(sh.small_bytes == 10);
-            CHECK(sh.bytes == 10);
-        }
-        // The next admission drains it to the main queue, where the budget's
-        // hand can reach it.
-        REQUIRE(m.insert_locked(sh, 64, TinyEntry{1}));
-        {
-            std::lock_guard lk{sh.mu};
-            CHECK(sh.map.size() == 2);
-            CHECK_FALSE(sh.map.find(0)->second.dead);   // both live: the revived
-            CHECK_FALSE(sh.map.find(64)->second.dead);  // one and the admission
-            CHECK(sh.small_bytes == 10);  // node 0's ten went to the main queue
-            CHECK(sh.main.size() == 1);
-            size_t spots = 0;
-            for (const auto* p : sh.main) spots += p == &*node;
-            CHECK(spots == 1);
-        }
     }
 }
 
@@ -578,111 +443,6 @@ TEST_CASE("the targeted unwind keeps a big flat cache for modified accounts, dro
     }
 }
 
-TEST_CASE("a FlatCache restore keeps the freq a dump loaded it with (s3fifo)",
-          "[node][flatcache][cachepolicy]") {
-    // Two code hashes that land in one shard, so the second body's admission
-    // drain meets the first: a restored body -- a dump's entry, seen twice --
-    // is promoted, a filled one is not. seed_freq 0 would load a dump as
-    // one-hit wonders, and a dump that fits the budget would not survive the
-    // load.
-    evmc::bytes32 h1{}, h2{};
-    for (uint64_t i = 2; i < 300 && h2 == evmc::bytes32{}; ++i) {
-        for (uint64_t j = 1; j < i; ++j) {
-            if (flat_cache_detail::KeyHash{}(h32(i)) % FlatCache::kShards ==
-                flat_cache_detail::KeyHash{}(h32(j)) % FlatCache::kShards) {
-                h1 = h32(j);
-                h2 = h32(i);
-                break;
-            }
-        }
-    }
-    REQUIRE(h2 != evmc::bytes32{});
-    // The code table's shard holds both bodies (232 bytes each) with room:
-    // 327680 * 20% / 64 shards = 1024 a shard.
-    FlatCache c{327680, CachePolicy::kS3Fifo};
-    REQUIRE(c.policy() == CachePolicy::kS3Fifo);
-    c.bind(1, h32(1));
-    REQUIRE(c.restore_code(h1, body(1, 40)));
-    {
-        const FlatCache::Reader r = c.reader();
-        r.fill_code(h2, body(2, 40));
-    }
-    CHECK(c.entries() == 2);  // the promoted restore survived the admission
-    const FlatCache::Reader r = c.reader();
-    CHECK(r.code(h1) != nullptr);
-    CHECK(r.code(h2) != nullptr);
-}
-
-TEST_CASE("FlatCache::write_through inserts the block's writes and moves the tag at VALID",
-          "[node][flatcache][cachepolicy]") {
-    FlatCache c{1u << 24};
-    const auto parent = h32(6);
-    c.bind(6, parent);  // bind's own drop of an empty cache is the clear the deltas below discount
-    const auto a1 = addr(1);
-    const uint64_t clears0 = c.stats().clears;
-    {
-        const FlatCache::Reader r = c.reader();
-        r.fill_account(a1, row(11));  // held before the block: updated, not inserted twice
-        r.fill_storage(a1, word(1), word(111));
-    }
-    // No block, no tag: a write set with nothing in it (what a root-writes-only
-    // block has at VALID) must not move the cache to head 0.
-    c.write_through(make_ws(0, evmc::bytes32{}, evmc::bytes32{}));
-    CHECK(c.tag().valid);
-    CHECK(c.tag().number == 6);
-
-    BlockWriteSet ws = make_ws(7, h32(7), parent);
-    ws.accounts.emplace_back(a1, row(12));            // changed
-    ws.accounts.emplace_back(addr(2), row(22));       // created: inserted
-    ws.accounts.emplace_back(addr(3), std::nullopt);  // deleted: held as an absence
-    ws.storage.emplace_back(a1, word(1), word(112));
-    ws.storage.emplace_back(a1, word(2), evmc::bytes32{});  // zero: no row
-    ws.storage.emplace_back(addr(2), word(1), word(221));
-    ws.code.emplace_back(h32(9), body(9, 40));
-
-    c.write_through(ws);
-    CHECK(c.stats().write_throughs == 1);
-    CHECK(c.reader().active());
-    {
-        const FlatCache::Reader r = c.reader();
-        AccountRow out;
-        CHECK(r.account(a1, out) == Hit::kPresent);
-        CHECK(out == row(12));
-        CHECK(r.account(addr(2), out) == Hit::kPresent);
-        CHECK(out == row(22));
-        CHECK(r.account(addr(3), out) == Hit::kAbsent);
-        evmc::bytes32 slot_out;
-        CHECK(r.storage(a1, word(1), slot_out) == Hit::kPresent);
-        CHECK(slot_out == word(112));
-        CHECK(r.storage(a1, word(2), slot_out) == Hit::kAbsent);  // the zero is no row
-        CHECK(r.storage(addr(2), word(1), slot_out) == Hit::kPresent);
-        CHECK(slot_out == word(221));
-        CHECK(r.code(h32(9)) != nullptr);
-    }
-    // The commit-time apply finds the tag already at this head and keeps
-    // everything.
-    const uint64_t epoch = c.epoch();
-    c.apply(ws);
-    CHECK(c.epoch() == epoch);
-    CHECK(c.stats().clears == clears0);
-    {
-        const FlatCache::Reader r = c.reader();
-        AccountRow out;
-        CHECK(r.account(addr(3), out) == Hit::kAbsent);
-    }
-    // And a block after it replays normally.
-    BlockWriteSet next = make_ws(8, h32(8), h32(7));
-    next.accounts.emplace_back(a1, row(13));
-    c.apply(next);
-    CHECK(c.stats().clears == clears0);
-    {
-        const FlatCache::Reader r = c.reader();
-        AccountRow out;
-        CHECK(r.account(a1, out) == Hit::kPresent);
-        CHECK(out == row(13));
-    }
-}
-
 // ------------------------------------------------- SharedNodeCache targeted unwind
 
 TEST_CASE("SharedNodeCache::targeted_unwind restores the positions the records name and keeps the rest",
@@ -792,68 +552,4 @@ TEST_CASE("SharedNodeCache::targeted_unwind restores the positions the records n
         return true;
     }));
     CHECK(walked == 4);
-}
-
-TEST_CASE("SharedNodeCache by s3fifo keeps to its budget, and a restore that fits it survives whole",
-          "[node][cachepolicy]") {
-    SharedNodeCache c{4096 * 64, CachePolicy::kS3Fifo};  // one entry of ~3 KiB per shard
-    REQUIRE(c.policy() == CachePolicy::kS3Fifo);
-    c.bind(1, h32(1));
-    // No block, no tag: a write set with nothing in it (what a root-writes-only
-    // block has at VALID) must not move the cache to head 0.
-    c.write_through_nodes(make_ws(0, evmc::bytes32{}, evmc::bytes32{}));
-    CHECK(c.tag().valid);
-    CHECK(c.tag().number == 1);
-    for (int i = 0; i < 200; ++i) {
-        const Bytes rlp(3000, static_cast<uint8_t>(i));
-        c.fill(h32(static_cast<uint64_t>(i)), {}, h32(static_cast<uint64_t>(i)), rlp);
-        CHECK(c.bytes() <= 4096 * 64);
-    }
-    CHECK(c.stats().evictions > 0);
-    CHECK(c.stats().fills == 200);
-    // The probation pass, where the keys sit together: owners hashed into one
-    // shard, so their admissions drain one another. A key seen once leaves
-    // through probation without displacing anything; a key seen twice is
-    // promoted and stays.
-    std::vector<uint64_t> mates;  // owners whose keys land in one shard
-    {
-        std::unordered_map<size_t, std::vector<uint64_t>> by_shard;
-        for (uint64_t i = 1; i < 1500 && mates.size() < 8; ++i) {
-            uint8_t kb[kMemKeyMax];
-            const size_t klen = encode_mem_key(h32(i), {}, kb);
-            const size_t shard =
-                std::hash<std::string_view>{}(std::string_view{reinterpret_cast<const char*>(kb), klen}) %
-                SharedNodeCache::kShards;
-            auto& v = by_shard[shard];
-            v.push_back(i);
-            if (v.size() > mates.size()) mates = v;
-        }
-    }
-    REQUIRE(mates.size() >= 8);
-    SharedNodeCache s{4096 * 64, CachePolicy::kS3Fifo};
-    s.bind(1, h32(1));
-    for (size_t i = 0; i < 8; ++i) {
-        s.fill(h32(mates[i]), {}, h32(0x50 + i), Bytes{static_cast<uint8_t>(i)});
-        if (i == 1) (void)s.lookup(h32(mates[1]), {});  // the second key: seen twice
-    }
-    CHECK_FALSE(s.lookup(h32(mates[0]), {}).has_value());  // seen once: gone through probation
-    CHECK(s.lookup(h32(mates[1]), {}).has_value());        // seen twice: promoted, kept
-    CHECK(s.lookup(h32(mates[7]), {}).has_value());        // the newest: still in probation
-    // A dump's entries go back in as seen twice. Small enough that no shard's
-    // share (4096) holds fewer than the keys spread over it, so what fits the
-    // budget survives the load whole.
-    SharedNodeCache r{4096 * 64, CachePolicy::kS3Fifo};
-    r.bind(1, h32(1));
-    for (int i = 0; i < 40; ++i) {
-        const Bytes rlp(100, static_cast<uint8_t>(i));
-        uint8_t kb[kMemKeyMax];
-        const size_t klen = encode_mem_key(h32(static_cast<uint64_t>(i)), {}, kb);
-        REQUIRE(r.restore(std::string{reinterpret_cast<const char*>(kb), klen},
-                          h32(static_cast<uint64_t>(i)), rlp));
-    }
-    CHECK(r.bytes() <= 4096 * 64);
-    CHECK(r.stats().evictions == 0);
-    for (int i = 0; i < 40; ++i) {
-        REQUIRE(r.lookup(h32(static_cast<uint64_t>(i)), {}).has_value());
-    }
 }

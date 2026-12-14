@@ -945,17 +945,17 @@ TEST_CASE("FlatCache --pool-fill-keep: the ring holds 8 moves; past it, and in t
     }
 }
 
-TEST_CASE("FlatCache --pool-fill-keep: write-through moves are recorded too, and the block that held a pool entry clears its mark",
+TEST_CASE("FlatCache --pool-fill-keep: a commit's move is recorded, and the block that held a pool entry clears its mark",
           "[node][flatcache][pool]") {
     const auto P = FlatCache::Src::kPool;
     FlatCache c{kAmple};
     c.set_keep_pool_fills(true);
     c.bind(1, h32(1));
     const auto pool = c.reader(P);
+    c.reader().fill_account(addr(1), row(1));  // held: the commit updates it in place
     auto ws = make_ws(2, h32(2), h32(1));
     ws.accounts.emplace_back(addr(1), row(2));
-    c.write_through(ws);
-    c.apply(ws);  // finds the tag there: no second move
+    c.apply(ws);
     pool.fill_account(addr(1), row(1));  // written by block 2: refused
     pool.fill_account(addr(3), row(3));
     pool.fill_storage(addr(3), word(1), word(1));
@@ -4132,7 +4132,7 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     // Plan 4's clocks sit right before "commit"; the classes tile the re-execs (first run's figures after a fallback).
     const std::vector<std::string> p4{"xt_pre_us",    "xt_insert_us", "xt_respec_us",  "xt_rest_us",
                                       "fin_defer_us", "ent_pin_us",   "ent_fault_us",  "exit_stats_us",
-                                      "exit_pin_us",  "dbl_n",        "dbl_first_us",  "dbl_second_us",
+                                      "exit_pin_us",
                                       "certain_n",    "certain_hit",  "certain_us",    "scout_runs",
                                       "scout_keys",   "scout_hit",    "scout_discard", "scout_budget",
                                       "scout_budget_reads", "scout_us", "scout_ewma_us", "code_ra_n",
@@ -4144,7 +4144,6 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
     CHECK(*(xt + static_cast<std::ptrdiff_t>(p4.size())) == "commit");
     CHECK(*(xt - 1) == "warm_late_us");  // --warm-reads' after-reply figures follow rwo_ws_unlink
     for (const auto& k : p4) CHECK(p[k].is_number_unsigned());
-    CHECK(p["dbl_n"] == 0);  // --p4-double-read off
     uint64_t rx_n = 0;
     for (const auto* c : {"missed", "failed2", "notqueued", "stolen"}) {
         for (const auto* f : {"_n", "_us", "_gas", "_evm_us"}) {
@@ -4176,18 +4175,15 @@ TEST_CASE("The VALID line of engine_newPayload carries the serial pass's meter a
 TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static cold misses, exec tail clocks",
           "[node][flatcache][pipeline][meter][p4]") {
     TxPair pair{kAmple, /*with_pool=*/false, 0, /*respec=*/true, 2, 0, BlockPipeline::Config{}.parallel_account_fold, 2, 0,
-                [](BlockPipeline::Config& c) { c.p4_double_read = true; }};
+                /*tune=*/{}};
     std::mt19937_64 rng{4242};
     std::vector<silkworm::Withdrawal> fund;
     for (size_t i = 0; i < pair.signers.size(); ++i) fund.push_back({i, 1000 + i, pair.signers[i].address, 1'000'000'000});
     pair.run(fund, {});
-    uint64_t dbl_n = 0, dbl_first = 0, dbl_second = 0, rx_n = 0, reexec_n = 0, st_acc = 0, of_acc = 0, plans = 0;
+    uint64_t rx_n = 0, reexec_n = 0, st_acc = 0, of_acc = 0, plans = 0;
     for (int b = 0; b < 6; ++b) {
         pair.run({}, pair.random_txs(rng, 12));
         const auto& o = pair.last;
-        dbl_n += o.us.dbl_n;
-        dbl_first += o.us.dbl_first_us;
-        dbl_second += o.us.dbl_second_us;
         for (const auto& c : o.us.ser.rx) {
             rx_n += c.n;
             CHECK(c.evm_us <= c.us);
@@ -4250,8 +4246,6 @@ TEST_CASE("Plan 4 meters over a pipeline: double read, re-exec classes, static c
     }
     CHECK(rx_n == reexec_n);
     CHECK(plans > 0);
-    CHECK(dbl_n > 0);  // the cached pipeline's flat cache hits in later blocks
-    CHECK(dbl_first > 0);
     CHECK(st_acc <= of_acc);
 }
 
@@ -4846,96 +4840,6 @@ TEST_CASE("plan 4 meters' own cost (prints; no assertion on time)", "[.][p4-cost
                 bloom_ns, clock_ns, tids.size(), rd_ns, rdr_ns, fa_tids.size(), fa_ns,
                 static_cast<unsigned long long>(sink & 1));
     SUCCEED();
-}
-
-TEST_CASE("--p4-double-read: a hit is looked up twice and counted; misses are not",
-          "[node][flatcache][hostdb][p4]") {
-    TempDb tmp{"dblread"};
-    Universe u;
-    auto db = backend_db(tmp, u);
-    FlatCache c{kAmple};
-    c.bind(1, h32(1));
-    DoubleRead cold, warm;
-    Answers a_cold, a_warm, a_plain;
-    for (int pass = 0; pass < 2; ++pass) {
-        const auto reader = c.reader();
-        auto rt = db->begin_read();
-        REQUIRE(rt.has_value());
-        DbHostBackend be{*db, *rt};
-        be.set_flat_cache(reader);
-        be.set_double_read(pass == 0 ? &cold : &warm);
-        (pass == 0 ? a_cold : a_warm) = ask(be, u);
-    }
-    {
-        auto rt = db->begin_read();
-        REQUIRE(rt.has_value());
-        DbHostBackend be{*db, *rt};
-        a_plain = ask(be, u);
-    }
-    CHECK(a_cold == a_plain);
-    CHECK(a_warm == a_plain);
-    CHECK(cold.n == 0);  // every first read missed
-    CHECK(warm.n == 4 + 12 + 1);  // the hits (the body the database lacks is a miss again)
-    CHECK(warm.first_ns > 0);
-    CHECK(warm.second_ns > 0);
-}
-
-TEST_CASE("pressure detector: event rate, refaults against the container's own baseline, only under a numeric memory.max",
-          "[node][pipeline][meter][pressure]") {
-    namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / ("z6m_cg_pressure_" + std::to_string(::getpid()));
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-    const auto put = [&](const char* name, const std::string& body) { std::ofstream{dir / name} << body; };
-    const auto sample = [&](uint64_t max_ev, uint64_t high_ev, uint64_t refault, const char* max) {
-        put("memory.stat", "anon 1\nfile 2\nworkingset_refault_file " + std::to_string(refault) + "\npgsteal 0\n");
-        put("memory.max", max);
-        put("memory.current", "52428800\n");
-        put("memory.events", "low 0\nhigh " + std::to_string(high_ev) + "\nmax " + std::to_string(max_ev) +
-                                 "\noom 0\noom_kill 0\n");
-        put("io.pressure", "some avg10=0 avg60=0 avg300=0 total=0\n");
-        const auto s = zilkworm::host::read_cgroup_counters_at(dir.string());
-        REQUIRE(s.ok);
-        return s;
-    };
-    zilkworm::host::MemPressure mp{zilkworm::host::MemPressure::Config{
-        .window = 4, .ev_per_block = 1.0, .refault_ratio = 3.0, .refault_floor = 100.0, .baseline_blocks = 10.0}};
-    auto prev = sample(0, 0, 0, "58720256\n");
-    uint64_t max_ev = 0, high_ev = 0, refault = 0;
-    const auto step = [&](uint64_t dmax, uint64_t dhigh, uint64_t dref, const char* max = "58720256\n") {
-        max_ev += dmax;
-        high_ev += dhigh;
-        refault += dref;
-        const auto cur = sample(max_ev, high_ev, refault, max);
-        mp.note(prev, cur);
-        prev = cur;
-        return mp.active();
-    };
-
-    CHECK_FALSE(step(0, 0, 0));
-    CHECK_FALSE(step(0, 0, 100));          // 25 refaults a block over the window: under the floor
-    CHECK(step(8, 0, 0));                  // memory.max hit at 2 events a block
-    CHECK(mp.entered() == 1);
-    CHECK(step(0, 0, 0));
-    CHECK(step(0, 0, 0));
-    CHECK(step(0, 0, 0));
-    CHECK_FALSE(step(0, 0, 0));            // the burst left the window
-    CHECK_FALSE(step(0, 3, 0));            // memory.high, below the rate
-    CHECK(step(0, 2, 0));                  // at it
-    for (int i = 0; i < 12; ++i) step(0, 0, 0);
-    CHECK_FALSE(mp.active());
-    CHECK(step(0, 0, 600));                // 150 a block over the window, the baseline near 0
-    // a container that lives at 600 a block stops being "under pressure" once that is its own level
-    for (int i = 0; i < 80; ++i) step(0, 0, 600);
-    CHECK_FALSE(mp.active());
-    CHECK(mp.baseline() > 300.0);
-    for (int i = 0; i < 4; ++i) step(0, 0, 5000);  // a spike far above it
-    CHECK(mp.active());
-    for (int i = 0; i < 4; ++i) step(0, 0, 0);
-    CHECK_FALSE(step(7, 7, 5000, "max\n"));  // no limit: never pressure
-    CHECK_FALSE(step(7, 7, 5000, "0\n"));    // cgroup v1 / no memory.max leaves 0: not a cap either
-    CHECK(mp.blocks_on() < mp.blocks());
-    fs::remove_all(dir);
 }
 
 namespace {
@@ -6655,99 +6559,6 @@ TEST_CASE("BlockPipeline with --fold-warm: the same blocks end as they do with t
     CHECK(warm_slots > 0);
 }
 
-// --warm-yield: same root, header, witness, state and BAL as with the flag off; slow paths at a width of one, so the
-// switch ends the warming in a block whose serial pass is long done.
-TEST_CASE("BlockPipeline with --warm-yield: the same blocks end as they do with the flag off",
-          "[node][flatcache][pipeline][prefetch][yield]") {
-    const FoldThreads fold_threads{4};
-    const Signer creator{21};
-    const Signer callers[]{Signer{31}, Signer{32}, Signer{33}, Signer{34}, Signer{35}, Signer{36}};
-    const evmc::address contract = silkworm::create_address(creator.address, 0);
-    auto tune = [](BlockPipeline::Config& pc) {
-        pc.ancestor_cache = false;
-        pc.warm_width = 1;  // the warming walks one path at a time: the slow tail crosses the prefetch's start
-    };
-    TxRig off{"wy_id_off", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
-              tune};
-    TxRig on{"wy_id_on", kAmple, false, true, 0, false, 2, 0, true, 2, 2, /*root_writes_only=*/true,
-             [&](BlockPipeline::Config& pc) {
-                 tune(pc);
-                 pc.warm_yield = true;
-             }};
-    off.hooks.warm_probe_for_test = [](const prefetch::PathJob&) {
-        std::this_thread::sleep_for(std::chrono::microseconds{500});
-    };
-    on.hooks.warm_probe_for_test = [](const prefetch::PathJob&) {
-        std::this_thread::sleep_for(std::chrono::microseconds{500});
-    };
-    std::vector<evmc::address> universe{contract};
-    for (const auto& s : callers) universe.push_back(s.address);
-    universe.push_back(creator.address);
-    uint64_t number = 1;
-    uint64_t nonce[6]{};
-    uint64_t left = 0;
-    uint32_t stor_nodes = 0, stor_accounts = 0;  // the storage folds' meter over the block
-    auto run = [&](const std::vector<silkworm::Withdrawal>& w, const std::vector<silkworm::Transaction>& txs,
-                   const std::vector<uint64_t>& used) {
-        const auto parent = off.header(number);
-        REQUIRE(parent == on.header(number));
-        const auto probe = off.pipe->execute(make_gas_block(parent, w, txs, used, evmc::bytes32{}));
-        REQUIRE(probe.status == BlockPipeline::Outcome::Status::kInvalid);
-        const auto a = off.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
-        REQUIRE(a.status == BlockPipeline::Outcome::Status::kValid);
-        REQUIRE(off.pipe->sync());
-        auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
-        INFO("block " << number + 1 << ": " << b.validation_error);
-        REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
-        REQUIRE(on.pipe->sync());
-        ++number;
-        CHECK(b.state_root == a.state_root);
-        CHECK(on.header(number) == off.header(number));
-        CHECK(on.witness(number) == off.witness(number));
-        CHECK(b.witness_bytes == a.witness_bytes);
-        CHECK(on.state(universe) == off.state(universe));
-        auto rt = on.db->begin_read();
-        auto rt2 = off.db->begin_read();
-        REQUIRE(rt.has_value());
-        REQUIRE(rt2.has_value());
-        const auto bal_on = on.db->get_bal(*rt, number);
-        const auto bal_off = off.db->get_bal(*rt2, number);
-        REQUIRE(bal_on.has_value());
-        REQUIRE(bal_off.has_value());
-        CHECK(*bal_on == *bal_off);
-        // The storage folds' split: the slots' folds run after the pass, none early (no --early-storage-fold).
-        CHECK(b.us.root_us.stor_early == 0);
-        stor_nodes = std::max(stor_nodes, b.us.root_us.stor_nodes);
-        stor_accounts = std::max(stor_accounts, b.us.root_us.stor_accounts);
-        // Off: no arm, no figures. On: the arm, and nothing lost between the warmed paths and the left ones.
-        CHECK_FALSE(a.warm_yield_arm.has_value());
-        CHECK(a.us.warm_yield_us == 0);
-        CHECK(a.us.warm_yield_jobs == 0);
-        CHECK(a.us.warm_yield_bypass == 0);
-        if (b.us.warm_distinct > 0) {
-            CHECK(b.warm_yield_arm == std::optional<bool>{true});
-            CHECK(b.us.warm_done + b.us.warm_yield_jobs == b.us.warm_distinct);
-            left += b.us.warm_yield_jobs;
-        }
-    };
-    std::vector<silkworm::Withdrawal> fund;
-    uint64_t wi = 0;
-    fund.push_back({wi++, 1, creator.address, 100'000'000});
-    for (const auto& c : callers) fund.push_back({wi++, 1, c.address, 100'000'000});
-    run(fund, {}, {});
-    run({}, {create_tx(creator, 0, kInit)}, {kCreateGas});
-    for (uint8_t k = 0; k < 2; ++k) {
-        std::vector<silkworm::Transaction> txs;
-        for (uint8_t i = 0; i < 60; ++i)
-            txs.push_back(call_tx(callers[i % 6], nonce[i % 6]++, contract, static_cast<uint8_t>(k * 60 + i + 1)));
-        run({}, txs, std::vector<uint64_t>(60, kSetGas));
-    }
-    off.hooks.warm_probe_for_test = nullptr;
-    on.hooks.warm_probe_for_test = nullptr;
-    CHECK(stor_nodes >= 1);  // --log-detail: the slots' storage tries were folded and their nodes read
-    CHECK(stor_accounts >= 1);
-    CHECK(left > 0);  // the switch met paths still queued
-}
 
 TEST_CASE("The VALID line carries the account fold's and the deferred witness's figures after the witness's, us, majflt and io still last",
           "[node][flatcache][pipeline][engine][account-fold]") {
@@ -7001,29 +6812,23 @@ TEST_CASE("BlockPipeline with the witness built after VALID: the same witness, s
 
 // ------------------------------------------------- the hot-state flags, on and off
 
-//! Every hot-state behaviour at once: the eviction by S3-FIFO, a per-owner cap,
-//! the write-through at VALID and the targeted unwind. Whatever the caches hold
-//! may only change how fast the block is answered, never what it answers.
+//! The targeted unwind and the node cache at once. Whatever the caches hold may
+//! only change how fast the block is answered, never what it answers.
 TEST_CASE("BlockPipeline with the hot-state flags on runs a chain as it runs without them, across a reorg the "
           "targeted unwind spares",
           "[node][flatcache][pipeline]") {
     Universe u;
     for (uint64_t i = 0; i < 12; ++i) u.accounts.push_back(addr(200 + i));
     constexpr uint64_t kBlocks = 14;
-    const int variant = GENERATE(0, 1, 2, 3);
-    CAPTURE(variant);  // 0 wt; 1 +targeted; 2 +s3fifo and the cap; 3 + the node cache
+    const int variant = GENERATE(0, 1, 2);
+    CAPTURE(variant);  // 0 nothing; 1 +the targeted unwind; 2 + the node cache
     const auto tune = [variant](BlockPipeline::Config& pc) {
-        pc.cache_write_through = true;
         pc.cache_targeted_unwind = variant >= 1;
-        pc.cache_policy = variant >= 2 ? CachePolicy::kS3Fifo : CachePolicy::kClock;
-        pc.cache_owner_cap_pct = variant >= 2 ? 20 : 0;
-        pc.shared_node_cache_bytes = variant >= 3 ? size_t{32} << 20 : 0;
+        pc.shared_node_cache_bytes = variant >= 2 ? size_t{32} << 20 : 0;
     };
     Rig plain{"hot_plain", 0};
     Rig cached{"hot_cached", kTight, 0, tune};
     REQUIRE(cached.pipe->flat_cache().enabled());
-    REQUIRE(cached.pipe->flat_cache().policy() == (variant >= 2 ? CachePolicy::kS3Fifo : CachePolicy::kClock));
-    REQUIRE(cached.pipe->flat_cache().tracks_owners() == (variant >= 2));
 
     std::mt19937_64 rng{99};
     uint64_t next_index = 0;
@@ -7046,7 +6851,6 @@ TEST_CASE("BlockPipeline with the hot-state flags on runs a chain as it runs wit
         if (warm) CHECK(b_out.flat_acc_hits > 0);
     };
     for (uint64_t n = 2; n <= kBlocks; ++n) step(n, withdrawals(rng, u, next_index), /*warm=*/n >= 4);
-    CHECK(cached.pipe->flat_cache().stats().write_throughs == kBlocks - 1);  // every block wrote through
     CHECK(cached.pipe->flat_cache().entries() > 0);
     const auto before = cached.pipe->flat_cache().stats();
 
@@ -7215,15 +7019,12 @@ TEST_CASE("BlockPipeline: a forkchoice to a sibling ends the same with the targe
           "caches, and the targeted unwind keeps the caches",
           "[node][flatcache][pipeline][unwind][cache][absent]") {
     using nlohmann::json;
-    const bool wt = GENERATE(false, true);
-    CAPTURE(wt);
     constexpr size_t kFlat = size_t{128} << 20;
     constexpr uint64_t kFiller = FlatCache::kUnwindScanMaxSlots + 4096;
-    const auto tune = [wt](bool caches, bool targeted) {
+    const auto tune = [](bool caches, bool targeted) {
         return [=](BlockPipeline::Config& pc) {
             pc.absent_filter = AbsenceFilter::Mode::kOn;
             if (!caches) return;
-            pc.cache_write_through = wt;
             pc.cache_targeted_unwind = targeted;
             pc.shared_node_cache_bytes = size_t{32} << 20;
         };
@@ -7399,37 +7200,6 @@ TEST_CASE("BlockPipeline: a forkchoice to a sibling ends the same with the targe
     CHECK(any_bal);
 }
 
-TEST_CASE("BlockPipeline with the hot-state flags on answers transactions as it answers them without them",
-          "[node][flatcache][pipeline]") {
-    const auto tune = [](BlockPipeline::Config& pc) {
-        pc.cache_policy = CachePolicy::kS3Fifo;
-        pc.cache_owner_cap_pct = 20;
-        pc.cache_write_through = true;
-        pc.shared_node_cache_bytes = size_t{32} << 20;  // the trie nodes ride along
-    };
-    TxPair pair{kTight, /*with_pool=*/true, /*cached_fallback_every=*/0, /*respec=*/false, /*reuse_mode=*/2,
-                /*respec_delay_us=*/0, /*acct_fold=*/false, /*respec_rounds=*/2, /*witness_defer=*/0,
-                tune};
-    REQUIRE(pair.cached.pipe->flat_cache().policy() == CachePolicy::kS3Fifo);
-    // refresh_head() at construction binds (and drops) the empty cache: the
-    // clears the checks below discount.
-    const uint64_t clears0 = pair.cached.pipe->flat_cache().stats().clears;
-    std::mt19937_64 rng{29};
-    pair.run(fund_all(pair), {});
-    for (int blk = 0; blk < 8; ++blk) {
-        pair.run({}, pair.random_txs(rng, 5 + rng() % 8));
-        INFO("block " << pair.number);
-        CHECK(pair.last.flat_acc_hits + pair.last.flat_slot_hits > 0);
-    }
-    for (int blk = 0; blk < 4; ++blk) {
-        // the conflicts a sender chain makes: the captures of one block read
-        // what another block's speculative workers wrote
-        pair.run({}, pair.chained_txs(rng, 5 + rng() % 8));
-    }
-    CHECK(pair.cached.pipe->flat_cache().stats().write_throughs == pair.number - 1);
-    CHECK(pair.cached.pipe->flat_cache().entries() > 0);
-    CHECK(pair.cached.pipe->flat_cache().stats().clears == clears0);
-}
 
 // --spec-scout on, against the same node off. Without a flat cache every scout run meets a placeholder (the sender
 // at least) and is discarded; with one, only the cold reads do. Either way every block ends as the off node's (root,

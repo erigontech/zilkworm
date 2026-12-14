@@ -40,7 +40,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kScoutSalt, 0x61c8864680b583ebull) \
     X(kScoutBudgetSalt, 0x2545f4914f6cd917ull) \
     X(kCodeReadaheadSalt, 0x6c6f3b1d9a0e4f27ull) \
-    X(kWarmYieldSalt, 0x1b8735931b873593ull) \
     X(kChainWarmSalt, 0x2f4a7c15d3e9b861ull) \
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
     X(kExtentPrefaultSalt, 0x7e2a91c4b3d6508full) \
@@ -110,10 +109,6 @@ inline bool scout_budget_arm(uint64_t block_number) noexcept {
 //! --code-readahead random: the block's arm (1 = get_code advises the code value's pages).
 inline bool code_readahead_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kCodeReadaheadSalt) & 1) != 0;
-}
-//! --warm-yield random: the block's arm (1 = the warming yields the drive to the prefetch).
-inline bool warm_yield_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kWarmYieldSalt) & 1) != 0;
 }
 //! --warm-reads random: the block's arm (1 = the read-only keys warm after the reply).
 inline bool warm_reads_late_arm(uint64_t block_number) noexcept {

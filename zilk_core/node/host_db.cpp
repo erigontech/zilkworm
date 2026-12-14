@@ -579,9 +579,7 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
         // canonical head and the undo journal make recoverable.
         flags |= MDBX_SAFE_NOSYNC;
         if (opts.lifo_reclaim) flags |= MDBX_LIFORECLAIM;
-        if (opts.mdbx_writemap) flags |= MDBX_WRITEMAP;
     }
-    if (opts.mdbx_nordahead) flags |= MDBX_NORDAHEAD;
     if (opts.exclusive) flags |= MDBX_EXCLUSIVE;
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -604,7 +602,6 @@ Result<std::unique_ptr<HostDb>> HostDb::open(const std::filesystem::path& path,
         // do (and cannot run).
         eo.read_only = opts.read_only || opts.never_commit;
         eo.prefault = opts.extent_prefault;
-        eo.map_random = opts.extent_map_random;
         eo.committed_tag = db->extent_seq_.load(std::memory_order_relaxed);
         // A weak head kept after a same-boot crash must be steady before recovery redoes past it and checkpoints.
         if (!eo.read_only) {
