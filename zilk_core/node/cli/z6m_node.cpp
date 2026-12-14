@@ -1109,7 +1109,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool exec_start_cap_us_given = false;
     std::optional<CapMode> exec_start_cap;  // --exec-start-cap fixed|random|adapt|adapt-ab
     uint8_t reuse_mode = node_defaults::kReuseMode;
-    bool reuse_given = false;           // --reuse-speculation was given
     bool spec_race = node_defaults::kSpecRace;              // --spec-race: the serial pass released at the cap, running beside the workers
     bool spec_race_given = false;       // --spec-race was given
     unsigned spec_race_wait_us = 2000;  // --spec-race-wait-us: its wait for one capture that is being made
@@ -1489,7 +1488,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                 shared_code_cache = std::string_view{argv[++i]} == "on";
         }
         else if (a == "--reuse-speculation") {
-            reuse_given = true;
             const std::string v = next("--reuse-speculation");
             if (v == "off") reuse_mode = 0;
             else if (v == "shadow") reuse_mode = 1;
