@@ -373,7 +373,7 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the serial pass's lap meter is always on: 0.02 ms a block, and the analysis ranks the re-executions by it"},
     {"--fa-episode-us", "#", nullptr, "the episode label's threshold is 1500 us (the record's value)"},
     {"--sweep-meter", "on,off", nullptr,
-     "the plan sweep's split is always metered: 0.013 ms a block on the rig, and sweep-in-wait's map part reads it"},
+     "the plan sweep's split is always metered: 0.013 ms a block on the rig, and the map part of the barrier wait reads it"},
     {"--pool-warm-dump", "#", nullptr, "the pool's warm selection is dumped every 10 heads (the record's value)"},
     {"--log-detail", "on,off", nullptr,
      "the VALID line is always the full one: every analysis tool (judge2, blockdb, the dashboard) reads its members"},
@@ -1618,7 +1618,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             std::fprintf(stderr,
                          "reader slots: this configuration keeps %llu threads reading the database for "
                          "life (helper pool %llu, re-speculation %llu, request workers %zu, the rest %llu) but it has "
-                         "%llu slots: lower --respec-threads or --workers\n",
+                         "%llu slots: lower --workers\n",
                          static_cast<unsigned long long>(held), static_cast<unsigned long long>(helpers),
                          static_cast<unsigned long long>(respec_held), workers,
                          static_cast<unsigned long long>(held - helpers - respec_held - workers),

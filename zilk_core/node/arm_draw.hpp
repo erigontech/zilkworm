@@ -1,9 +1,8 @@
 // Copyright 2026 The Zilkworm Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-//! Per-block / per-request random arms for live A/B (--exec-start-cap random, --respec-late-sweep random,
-//! --respec-job-gas random, --payload-scan random). Each knob hashes its own salt, so the draws are independent of
-//! one another.
+//! Per-block / per-request random arms for live A/B (--exec-start-cap random, --payload-scan random, --warm-reads
+//! random, --spec-scout random). Each knob hashes its own salt, so the draws are independent of one another.
 
 #pragma once
 
