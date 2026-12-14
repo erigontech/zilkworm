@@ -876,7 +876,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
     const bool sw_wait = early && sw;
     if (early) {
         const bool map3_async =
-            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
+            cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.map3_async;
         const bool fed_defer =
             cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
         respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
@@ -952,8 +952,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             // so every capture the plan can have is published, and a sweep kept going would find nothing to
             // revisit -- the flag stands down for the block.
             const bool map3_async =
-                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && map3_async_for(cfg, block.header.number);
-            if (cfg.map3_async_random) out.map3_async_arm = map3_async;
+                cfg.respec_rounds >= 3 && respec_pool->size() > 0 && cfg.map3_async;
             const bool fed_defer =
                 cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
             if (cfg.fed_defer_random) out.fed_defer_arm = fed_defer;

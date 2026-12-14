@@ -471,6 +471,8 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "late is predicted and queued on a thread of the re-speculation's pool"},
     {"--sweep-in-wait", "on,off,random", nullptr,
      "the plan's set-up and the published first captures' writes are prepared in the barrier's wait (on)"},
+    {"--map3-async", "on,off,random", nullptr,
+     "the third round's map is filled by a job of the re-speculation's pool (on)"},
     {"--respec-job-gas", "limit,used,random", nullptr,
      "what must be under 3 M gas for a re-run is the gas the transaction declares (limit); the used "
      "spelling was a near-miss, never re-run"},
@@ -794,13 +796,6 @@ void usage() {
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
         "                         Needs --reuse-speculation shadow or on and\n"
         "                         no --exec-start-cap-us\n"
-        "  --map3-async <on|off|random>\n"
-        "                         fill the third round's map (respec.hpp map3_) on a task of the\n"
-        "                         re-speculation's pool, in the sweep's transaction order, instead\n"
-        "                         of on the engine thread (default on); the third round and the\n"
-        "                         fed hook wait for it. No effect without --respec-rounds 3 and\n"
-        "                         the re-speculation. random: each block draws on/off (a hash of\n"
-        "                         its number); its VALID line has map3_async 0/1\n"
         "  --fed-defer <on|off|random>\n"
         "                         apply the fed hook's twice-updated supersede on the third round's\n"
         "                         reader, not on the serial pass's thread (default on); the map the\n"
@@ -997,9 +992,6 @@ int main(int argc, char** argv) {
     constexpr unsigned respec_threads = node_defaults::kRespecThreads;  // the record's 8, kept for life
     constexpr unsigned respec_wait_us = node_defaults::kRespecWaitUs;  // the record's 1000 us for one capture, 6000 us for a block
     bool read_memo = node_defaults::kReadMemo;  // test hook: the node always reads the worker answers first (fold P5b)
-    bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
-    bool map3_async_given = false;
-    bool map3_async_random = false;  // --map3-async random
     bool fed_defer = node_defaults::kFedDefer;  // --fed-defer: the fed hook's third-round supersede runs on map3's reader
     bool fed_defer_given = false;
     bool fed_defer_random = false;  // --fed-defer random
@@ -1244,14 +1236,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "on") respec = true;
             else { std::fprintf(stderr, "--respec: on or off\n"); return 2; }
             respec_given = true;
-        }
-        else if (a == "--map3-async") {
-            const std::string v = next("--map3-async");
-            const auto k = parse_knob(v, true);
-            if (!k) { std::fprintf(stderr, "--map3-async: on, off or random\n"); return 2; }
-            map3_async = *k == Knob::On;
-            map3_async_random = *k == Knob::Random;
-            map3_async_given = true;
         }
         else if (a == "--fed-defer") {
             const std::string v = next("--fed-defer");
@@ -1535,9 +1519,8 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
                  "(--exec-start-cap-us releases it early)");
         }
     }
-    if (!respec &&
-        (map3_async_given || fed_defer_given)) {
-        warn("--map3-async and --fed-defer have no effect without --respec on");
+    if (!respec && fed_defer_given) {
+        warn("--fed-defer has no effect without --respec on");
     }
     // The helper pool: the speculative workers and the other threads that serve the pass.
     if (parallel_folds > std::max({prewarm_threads, prefetch_threads, 2u})) {
@@ -1709,8 +1692,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.note_after_reply_random = note_after_reply == Knob::Random;
     pc.rebase_acct = knob_or(rebase_acct, node_defaults::kRebaseAcct) == Knob::On;
     pc.rebase_acct_random = rebase_acct == Knob::Random;
-    pc.map3_async = map3_async;
-    pc.map3_async_random = map3_async_random;
+    pc.map3_async = node_defaults::kMap3Async;
     pc.fed_defer = fed_defer;
     pc.fed_defer_random = fed_defer_random;
     pc.fixed_off_path = knob_or(fixed_off_path, node_defaults::kFixedOffPath) == Knob::On;
@@ -1809,7 +1791,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("fold_parts", pc.fold_parts + 2 * pc.fold_parts_random);
         pr("fold_warm", pc.fold_warm);
         pr("front_overlap", pc.front_overlap);
-        pr("map3_async", pc.map3_async + 2 * pc.map3_async_random);
+        pr("map3_async", pc.map3_async);
         pr("mdbx_lifo", node_defaults::kMdbxLifo);
         pr("mdbx_sync_every", mdbx_sync_every);
         pr("note_after_reply", pc.note_after_reply + 2 * pc.note_after_reply_random);

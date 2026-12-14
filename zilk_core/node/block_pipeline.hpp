@@ -271,9 +271,6 @@ class BlockPipeline {
         //! serial pass's fed hook wait for it (the map content is what it is without the flag). No effect without
         //! --respec-rounds 3 and the re-speculation's pool.
         bool map3_async{false};
-        //! --map3-async random: each block draws on/off (a hash of its number) and its VALID line says which (map3_async).
-        //! Wins over map3_async.
-        bool map3_async_random{false};
         //! --fed-defer: the fed hook's twice-updated supersede runs on the reader of that map (the third round's
         //! worker), not on the serial pass's thread; the map the second round reads is still superseded on the fed
         //! thread. No effect without --respec-rounds 3 and the re-speculation's pool.

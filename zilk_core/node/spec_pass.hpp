@@ -117,11 +117,6 @@ inline bool pass_ahead_for(const BlockPipeline::Config& c, uint64_t number) noex
     return c.pass_ahead_random ? pass_ahead_arm(number) : c.pass_ahead;
 }
 
-//! The block's map3-async arm: the flag, or under --map3-async random a draw by the number.
-inline bool map3_async_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
-    return c.map3_async_random ? map3_async_arm(number) : c.map3_async;
-}
-
 //! The block's fed-defer arm: the flag, or under --fed-defer random a draw by the number.
 inline bool fed_defer_for(const BlockPipeline::Config& c, uint64_t number) noexcept {
     return c.fed_defer_random ? fed_defer_arm(number) : c.fed_defer;

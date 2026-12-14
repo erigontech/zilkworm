@@ -27,7 +27,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
 #define Z6M_ARM_SALTS(X) \
     X(kPayloadScanSalt, 0x5bd1e9955bd1e995ull) \
     X(kNoteAfterSalt, 0x7d4c91ba2f6e8a53ull) \
-    X(kMap3AsyncSalt, 0x7f4a7c159e3779b9ull) \
     X(kFedDeferSalt, 0x2545f4914f6cdd1dull) \
     X(kFixedOffSalt, 0x9fb21c651e98df25ull) \
     X(kFoldPartsSalt, 0x9b05688c2b3e6c1full) \
@@ -69,8 +68,6 @@ inline uint64_t cap_adapt_coin(uint64_t block_number) noexcept { return splitmix
 inline bool cap_adapt_ab_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kCapAdaptAbSalt) & 1) != 0;
 }
-//! --map3-async random: the block's arm (1 = the third round's map is filled off the engine thread).
-inline bool map3_async_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kMap3AsyncSalt) & 1) != 0; }
 //! --fed-defer random: the block's arm (1 = the fed hook's third-round supersede waits for map3_'s readers).
 inline bool fed_defer_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kFedDeferSalt) & 1) != 0; }
 //! --fixed-off-path random: the block's arm (1 = parked commit worker, recorders swapped).
