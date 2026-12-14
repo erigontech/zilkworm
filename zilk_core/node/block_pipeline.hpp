@@ -254,9 +254,6 @@ class BlockPipeline {
         //! re-speculation pool's threads for as long as it runs, so it wants at least two (`--respec-threads`): a pool
         //! of one sweeps first and works only after.
         bool respec_late_sweep{false};
-        //! --respec-late-sweep random: each block draws on/off (a hash of its number) and its VALID line says which
-        //! (late_sweep). Wins over respec_late_sweep.
-        bool respec_late_sweep_random{false};
 
         //! --sweep-in-wait: in the spec barrier's wait, on the engine thread, each first capture that has published has
         //! its writes prepared for the version map (VersionMap::prepare: the diff's index, the code's hash, the map's

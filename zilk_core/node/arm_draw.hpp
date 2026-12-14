@@ -25,7 +25,6 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
 //! Every arm's salt, in one list: a salt added anywhere else escapes the check below that no two are equal
 //! (two arms on one salt draw the same coin for every block: 12-13, nocap-adapt = serial-race).
 #define Z6M_ARM_SALTS(X) \
-    X(kLateSweepSalt, 0xa5a5c3c3f0f01234ull) \
     X(kPayloadScanSalt, 0x5bd1e9955bd1e995ull) \
     X(kNoteAfterSalt, 0x7d4c91ba2f6e8a53ull) \
     X(kMap3AsyncSalt, 0x7f4a7c159e3779b9ull) \
@@ -60,8 +59,6 @@ constexpr bool salts_distinct() noexcept {
 static_assert(arm_draw_detail::salts_distinct(), "two arms share a salt");
 #undef Z6M_ARM_SALTS
 
-//! --respec-late-sweep random: the block's arm (1 = sweep kept going).
-inline bool late_sweep_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLateSweepSalt) & 1) != 0; }
 //! --exec-start-cap random: the block's index into the levels (its own coin, independent of the other arms).
 inline uint64_t exec_start_cap_arm(uint64_t block_number, uint64_t n) noexcept {
     return splitmix64(block_number ^ kExecStartCapSalt) % n;

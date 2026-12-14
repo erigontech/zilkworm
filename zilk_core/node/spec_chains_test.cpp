@@ -858,7 +858,6 @@ struct RigOptions {
     unsigned respec_threads{0};        //!< Config::respec_threads (0: the default 8)
     uint32_t respec_wait_budget_us{0};  //!< Config::respec_wait_budget_us (0: the default 6000)
     bool respec_late_sweep{false};     //!< Config::respec_late_sweep (the race's plan kept going beside the pass)
-    bool respec_late_sweep_random{false};  //!< Config::respec_late_sweep_random (each block draws on/off)
     uint8_t respec_rounds{0};           //!< Config::respec_rounds (0: the default 2)
     bool map3_async{false};             //!< Config::map3_async (needs 3 rounds)
     bool fed_defer{false};              //!< Config::fed_defer (needs 3 rounds)
@@ -926,7 +925,6 @@ struct Rig {
         if (o.respec_threads != 0) pc.respec_threads = o.respec_threads;
         if (o.respec_wait_budget_us != 0) pc.respec_wait_budget_us = o.respec_wait_budget_us;
         pc.respec_late_sweep = o.respec_late_sweep;
-        pc.respec_late_sweep_random = o.respec_late_sweep_random;
         if (o.respec_rounds != 0) pc.respec_rounds = o.respec_rounds;
         pc.map3_async = o.map3_async;
         pc.fed_defer = o.fed_defer;
@@ -2223,27 +2221,8 @@ TEST_CASE("BlockPipeline: --spec-race-reexec-max-gas: the pass waits for a monst
     CHECK(outs[3].us.spec_exec_missing == 1);
 }
 
-TEST_CASE("arm draws: every arm's coin is even and by the number alone", "[node][spec][cap][arms]") {
-    BlockPipeline::Config c{};
-    c.respec_late_sweep_random = true;
+TEST_CASE("arm draws: the scan's coin is even and by the request counter alone", "[node][spec][cap][arms]") {
     constexpr size_t kBlocks = 100'000;
-    size_t late_cell[2] = {};
-    for (uint64_t n = 24'000'000; n < 24'000'000 + kBlocks; ++n) {
-        const bool late = late_sweep_for(c, n);
-        CHECK(late == late_sweep_for(c, n));
-        ++late_cell[late ? 1 : 0];
-    }
-    for (const size_t k : late_cell) {
-        CHECK(k > kBlocks / 2 * 95 / 100);
-        CHECK(k < kBlocks / 2 * 105 / 100);
-    }
-    // the flag alone, unless random
-    c.respec_late_sweep_random = false;
-    CHECK_FALSE(late_sweep_for(c, 5));
-    c.respec_late_sweep = true;
-    CHECK(late_sweep_for(c, 5));
-    CHECK(late_sweep_for(c, 6));
-
     // the scan's draw, by a request counter: even
     size_t scanned = 0;
     for (uint64_t k = 0; k < kBlocks; ++k) scanned += payload_scan_arm(k) ? 1u : 0u;
@@ -2274,7 +2253,6 @@ TEST_CASE("sweep_in_wait_arm: its own coin -- about half the blocks, independent
         bool (*arm)(uint64_t);
     };
     const Other others[] = {
-        {"late_sweep", late_sweep_arm},
         {"map3_async", map3_async_arm},
         {"fed_defer", fed_defer_arm},
     };
@@ -2287,16 +2265,13 @@ TEST_CASE("sweep_in_wait_arm: its own coin -- about half the blocks, independent
     }
 }
 
-TEST_CASE("BlockPipeline: --respec-late-sweep random: each block's arm is drawn, shown on the line's outcome, and the "
-          "block is the control's either way",
-          "[node][spec][pipeline][race][respec][arms]") {
+TEST_CASE("BlockPipeline: --respec-late-sweep: late_on lands the same state root and witness as late_off",
+          "[node][spec][pipeline][race][respec]") {
     Rigs rigs;
     rigs.add("plain", {.workers = 4, .reuse = 0, .read_probe = true});
     rigs.add("late_off", {.workers = 4, .reuse = 2, .race = true, .respec = true, .read_probe = true});
     rigs.add("late_on", {.workers = 4, .reuse = 2, .race = true, .respec = true, .respec_late_sweep = true,
                          .read_probe = true});
-    rigs.add("late_random", {.workers = 4, .reuse = 2, .race = true, .respec = true,
-                             .respec_late_sweep_random = true, .read_probe = true});
     std::vector<evmc::address> senders;
     for (uint64_t i = 0; i < 4; ++i) senders.push_back(acct(500 + i));
     const evmc::address contract = silkworm::create_address(senders[0], 0);
@@ -2322,7 +2297,6 @@ TEST_CASE("BlockPipeline: --respec-late-sweep random: each block's arm is drawn,
     }
     std::mt19937_64 rng{23};
     std::set<uint8_t> set_slots;
-    size_t arms_seen[2] = {0, 0};
     for (int blk = 0; blk < 12; ++blk) {
         std::vector<silkworm::Transaction> txs;
         std::vector<uint64_t> used;
@@ -2345,17 +2319,8 @@ TEST_CASE("BlockPipeline: --respec-late-sweep random: each block's arm is drawn,
             CHECK(outs[k].witness_bytes == outs[0].witness_bytes);
             CHECK(rigs.rigs[k]->state(rigs.universe) == rigs.rigs[0]->state(rigs.universe));
         }
-        // the field exists only under random, and is the block's hash draw
-        CHECK_FALSE(outs[0].late_sweep_arm.has_value());
-        CHECK_FALSE(outs[1].late_sweep_arm.has_value());
-        CHECK_FALSE(outs[2].late_sweep_arm.has_value());
-        REQUIRE(outs[3].late_sweep_arm.has_value());
-        CHECK(*outs[3].late_sweep_arm == late_sweep_arm(rigs.number + 1));
-        ++arms_seen[*outs[3].late_sweep_arm ? 1u : 0u];
         ++rigs.number;
     }
-    CHECK(arms_seen[0] > 0);
-    CHECK(arms_seen[1] > 0);
 }
 
 TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once; every block is the control's",

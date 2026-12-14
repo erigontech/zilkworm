@@ -477,7 +477,6 @@ struct Outcome {
     //! index (0..3) and the block's gas bucket (0..7); unset under the fixed mode.
     std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
     //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
-    std::optional<bool> late_sweep_arm;
     //! The engine's reads the block memo answered; the workers' entries in it.
     uint32_t memo_hits{0}, memo_puts{0};
     //! The block's --map3-async random arm; unset otherwise.

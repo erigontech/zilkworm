@@ -1182,8 +1182,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                   ",\"pa_failed\":" + std::to_string(job.out.pa->failed) +
                                                   ",\"pa_us\":" + std::to_string(job.out.pa->busy_us)
                                             : std::string{}) +
-                                (job.out.late_sweep_arm ? ",\"late_sweep\":" + std::to_string(*job.out.late_sweep_arm ? 1 : 0)
-                                                    : std::string{}) +
                                 (job.out.map3_async_arm ? ",\"map3_async\":" + std::to_string(*job.out.map3_async_arm ? 1 : 0)
                                                     : std::string{}) +
                                 (job.out.fed_defer_arm ? ",\"fed_defer\":" + std::to_string(*job.out.fed_defer_arm ? 1 : 0)

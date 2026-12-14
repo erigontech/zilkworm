@@ -864,7 +864,6 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         out.cap_bucket = cap_choice.bucket;
         if (cap_choice.us) out.cap_level = cap_choice.level;
     }
-    if (cfg.respec_late_sweep_random) out.late_sweep_arm = late_sweep_for(cfg, block.header.number);
     if (asked_us) release_cap_us = *asked_us;
     else if (spec_race) release_cap_us = 4000;
     t_stage0 = t_pre;
@@ -882,7 +881,7 @@ void SpecPass::launch(const SpecLimits& lim, clock::time_point t_pre) {
         const bool fed_defer =
             cfg.respec_rounds >= 3 && respec_pool->size() > 0 && fed_defer_for(cfg, block.header.number);
         respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                       late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
+                       cfg.respec_late_sweep && spec_race, map3_async, fed_defer);
         respec->set_job_gas_by_used(cfg.respec_job_gas_used);
         respec->set_sweep_in_wait(sw_wait);
         reuse_table->round_two_limit = cfg.respec_wait_limit_us;
@@ -962,7 +961,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             if (!respec) {  // no --respec: the whole plan here, as always
                 probe::hit(probe::kRespecLate);
                 respec.emplace(*reuse_table, block, cfg.respec_rounds >= 3,
-                              late_sweep_for(cfg, block.header.number) && spec_race, map3_async, fed_defer);
+                              cfg.respec_late_sweep && spec_race, map3_async, fed_defer);
                 respec->set_job_gas_by_used(cfg.respec_job_gas_used);
                 reuse_table->round_two_limit = cfg.respec_wait_limit_us;
                 reuse_table->round_two_budget = cfg.respec_wait_budget_us;
@@ -974,7 +973,7 @@ silkworm::RespecRun* SpecPass::respec_plan() {
             out.us.respec.mode = 1;
             (void)launch_respec(run);
             const bool pa = reuse_table->serial_race && pass_ahead_for(cfg, block.header.number);
-            if (!(late_sweep_for(cfg, block.header.number) && spec_race)) probe::hit(probe::kLateSweepOff);
+            if (!(cfg.respec_late_sweep && spec_race)) probe::hit(probe::kLateSweepOff);
             if (!map3_async) probe::hit(probe::kMap3Off);
             if (!fed_defer) probe::hit(probe::kFedOff);
             if (!pa) probe::hit(probe::kPassAheadOff);

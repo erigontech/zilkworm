@@ -1297,7 +1297,6 @@ TEST_CASE("node_defaults::apply sets the node's speed features on a bare Config"
     CHECK(pc.read_memo);  // 12-11 judge2: -1.49 ms/blk of the CL-visible total
     CHECK(node_defaults::kPayloadScan);
     CHECK(node_defaults::kSharedCodeCache);
-    CHECK_FALSE(pc.respec_late_sweep_random);
     CHECK_FALSE(pc.fold_parts_random);
 }
 

@@ -466,6 +466,9 @@ constexpr RetiredFlag kRetiredFlags[] = {
      "the serial pass waits the record's 1000 us for a capture a thread is making, and 6000 us in all "
      "for a block"},
     {"--respec-rounds", "#", nullptr, "the re-speculation runs the record's 3 rounds"},
+    {"--respec-late-sweep", "on,off,random", nullptr,
+     "with the race the plan's sweep is kept going after the cap (on): a first capture that publishes "
+     "late is predicted and queued on a thread of the re-speculation's pool"},
     {"--respec-job-gas", "limit,used,random", nullptr,
      "what must be under 3 M gas for a re-run is the gas the transaction declares (limit); the used "
      "spelling was a near-miss, never re-run"},
@@ -789,15 +792,6 @@ void usage() {
         "                         the serial pass -17 % on mainnet, matched by gas); off.\n"
         "                         Needs --reuse-speculation shadow or on and\n"
         "                         no --exec-start-cap-us\n"
-        "  --respec-late-sweep <on|off|random>\n"
-        "                         with the race, keep the plan's sweep going after the cap\n"
-        "                         (default on): a first capture that publishes late is predicted\n"
-        "                         and queued as it comes, on a thread of the re-speculation's pool\n"
-        "                         beside its workers, instead of the serial pass executing the\n"
-        "                         transaction for having no prediction. Every capture the sweep\n"
-        "                         grows the plan by is checked like any other: a late or wrong\n"
-        "                         prediction wastes work, never the block. random: each block draws\n"
-        "                         on/off (a hash of its number); its VALID line has late_sweep 0/1\n"
         "  --sweep-in-wait <on|off|random>\n"
         "                         the plan's set-up and, in the same barrier wait, the writes of every\n"
         "                         first capture that has published are prepared for the version map;\n"
@@ -1007,9 +1001,6 @@ int main(int argc, char** argv) {
     bool respec_given = false;  // the warnings below are for an explicit --respec only: it is on by default
     constexpr unsigned respec_threads = node_defaults::kRespecThreads;  // the record's 8, kept for life
     constexpr unsigned respec_wait_us = node_defaults::kRespecWaitUs;  // the record's 1000 us for one capture, 6000 us for a block
-    bool respec_late_sweep = node_defaults::kRespecLateSweep;  // --respec-late-sweep: the plan's sweep kept going after the cap
-    bool respec_late_sweep_given = false;
-    bool respec_late_sweep_random = false;  // --respec-late-sweep random
     bool sweep_in_wait = node_defaults::kSweepInWait, sweep_in_wait_random = false, sweep_in_wait_given = false;  // --sweep-in-wait
     bool read_memo = node_defaults::kReadMemo;  // test hook: the node always reads the worker answers first (fold P5b)
     bool map3_async = node_defaults::kMap3Async;  // --map3-async: the third round's map filled off the engine thread
@@ -1259,14 +1250,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             else if (v == "on") respec = true;
             else { std::fprintf(stderr, "--respec: on or off\n"); return 2; }
             respec_given = true;
-        }
-        else if (a == "--respec-late-sweep") {
-            const std::string v = next("--respec-late-sweep");
-            const auto k = parse_knob(v, true);
-            if (!k) { std::fprintf(stderr, "--respec-late-sweep: on, off or random\n"); return 2; }
-            respec_late_sweep = *k == Knob::On;
-            respec_late_sweep_random = *k == Knob::Random;
-            respec_late_sweep_given = true;
         }
         else if (a == "--sweep-in-wait") {
             const std::string v = next("--sweep-in-wait");
@@ -1567,16 +1550,11 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
     }
     if (!respec &&
-        (respec_late_sweep_given || map3_async_given ||
+        (map3_async_given ||
          fed_defer_given || sweep_in_wait_given)) {
-        warn("--respec-late-sweep, --map3-async, --fed-defer "
+        warn("--map3-async, --fed-defer "
              "and --sweep-in-wait "
              "have no effect without --respec on");
-    }
-    if (respec_late_sweep_given && respec_active && (respec_late_sweep || respec_late_sweep_random) && !spec_race) {
-        warn("--respec-late-sweep has no effect without --spec-race: the plan waits for every speculative "
-             "worker, so every capture it can have is published, and a sweep kept going would find nothing "
-             "to revisit");
     }
     if (sweep_in_wait_given && (sweep_in_wait || sweep_in_wait_random) && !respec_active) {
         warn("--sweep-in-wait has no effect without the re-speculation (--respec on)");
@@ -1743,8 +1721,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.respec_rounds = static_cast<uint8_t>(respec_rounds);
     pc.respec_wait_limit_us = respec_wait_us;
     pc.respec_wait_budget_us = 6 * respec_wait_us;
-    pc.respec_late_sweep = respec_late_sweep;
-    pc.respec_late_sweep_random = respec_late_sweep_random;
+    pc.respec_late_sweep = node_defaults::kRespecLateSweep;
     pc.sweep_in_wait = sweep_in_wait;
     pc.sweep_in_wait_random = sweep_in_wait_random;
     pc.read_memo = read_memo;
@@ -1871,7 +1848,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used);
-        pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
+        pr("respec_late_sweep", pc.respec_late_sweep);
         pr("sweep_in_wait", pc.sweep_in_wait + 2 * pc.sweep_in_wait_random);
         pr("respec_rounds", pc.respec_rounds);
         pr("respec_threads", pc.respec_threads);
