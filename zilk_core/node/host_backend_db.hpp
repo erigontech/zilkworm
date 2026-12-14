@@ -14,7 +14,6 @@
 #include <zilk_core/node/flat_cache.hpp>
 #include <zilk_core/node/prefetch.hpp>
 #include <zilk_core/node/warm_recorder.hpp>
-#include <zilk_core/node/warm_stream.hpp>
 
 #include <bit>
 #include <memory>
@@ -189,8 +188,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     void set_cold_log(std::vector<::silkworm::ColdRead>* v) noexcept { cold_log_ = v; }
     //! Z6M_RACE_COVER (rig test hook): every key that reaches mdbx goes to `l` (null: nothing).
     void set_cold_keys(::silkworm::ColdKeyLog* l) noexcept { cold_keys_ = l; }
-    //! --warm-stream: every account/slot read goes to `t` first (null: none).
-    void set_key_tap(KeyTap* t) noexcept { tap_ = t; }
 
     bool get_account(const evmc::address& addr, ::zilkworm::Account& out) const noexcept override {
         const auto t0 = std::chrono::steady_clock::now();
@@ -199,7 +196,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         bool from_db = false;
         uint64_t miss_ns = 0;
         if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
-        if (tap_ != nullptr) tap_->on_key(addr, nullptr);
         warm_note_account(addr);
         const auto memo = memo_read_ != nullptr ? memo_read_->get_account(addr, held) : BlockReadMemo::Hit::kMiss;
         if (memo != BlockReadMemo::Hit::kMiss) {
@@ -278,7 +274,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
         bool from_db = false;
         uint64_t miss_ns = 0;
         if (probe_slow_hook_for_test != nullptr) probe_slow_hook_for_test();  // the probe's seat
-        if (tap_ != nullptr) tap_->on_key(addr, &key);
         warm_note_slot(addr, key);
         const auto memo = memo_read_ != nullptr ? memo_read_->get_storage(addr, key, held) : BlockReadMemo::Hit::kMiss;
         if (memo != BlockReadMemo::Hit::kMiss) {
@@ -591,7 +586,6 @@ class DbHostBackend final : public ::zilkworm::HostBackend {
     mutable size_t cache_hits_{0}, cache_misses_{0};
     FlatCache::Reader flat_;
     const BlockReadMemo* memo_read_{nullptr};
-    KeyTap* tap_{nullptr};
     BlockReadMemo* memo_put_{nullptr};
     uint64_t memo_ticket_{0};
     mutable uint64_t memo_puts_{0};

@@ -63,7 +63,7 @@ class WitnessRecorder final : public ::zilkworm::WitnessSink {
         code_bytes_ += code.size();
     }
 
-    //! note_code for a body the caller holds shared (--loop-code-ref): kept as it is, no copy.
+    //! note_code for a body the caller holds shared: kept as it is, no copy.
     void note_code_owned(const evmc::bytes32& code_hash, const std::shared_ptr<const Bytes>& code) noexcept override {
         auto [it, inserted] = codes_.try_emplace(code_hash);
         if (!inserted) return;

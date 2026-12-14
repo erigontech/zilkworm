@@ -376,6 +376,17 @@ constexpr RetiredFlag kRetiredFlags[] = {
     {"--pool-warm-dump", "#", nullptr, "the pool's warm selection is dumped every 10 heads (the record's value)"},
     {"--log-detail", "on,off", nullptr,
      "the VALID line is always the full one: every analysis tool (judge2, blockdb, the dashboard) reads its members"},
+    {"--loop-code-ref", "on,off,random", nullptr,
+     "a first-touched code body is kept by reference in the state and the recorder, and the recorder's slot note "
+     "resolves the account once per run (judge2, 12-13: total -0.51 [-0.75,-0.27], us.exec -0.53 [-0.71,-0.33])"},
+    {"--warm-snap-io", "buffered,direct,random", nullptr,
+     "a snapshot's bytes always go through one ::write stream: the page cache holds the file's pages"},
+    {"--nocap-ahead-adapt", "on,off,random", nullptr,
+     "which transactions are walked is not learned: any whose gas limit is over the floor, the 4 heaviest "
+     "from the pass's start (12-13: OFF, total +0.02 [-0.32,+0.35])"},
+    {"--warm-stream", "on,off,random", nullptr,
+     "a run's paths are published at its end, as one queue always did; the in-run feed measured +0.13 [-0.33,+0.57] "
+     "on node A and failed its node B smoke"},
 };
 
 const RetiredFlag* retired_flag(const std::string& a) {
@@ -708,12 +719,6 @@ void usage() {
         "                         needs --early-storage-fold and --prefetch-threads > 1). random:\n"
         "                         per block (a hash of its number). VALID line: fold_warm 0/1,\n"
         "                         us.parts fold_warm_slots\n"
-        "  --warm-stream <on|off|random>\n"
-        "                         a worker publishes its run's new keys' paths every 32 keys inside\n"
-        "                         the run (<= 4096 a run) and when a race cancels it; with --warm-reads\n"
-        "                         now the pass's own runs feed a ring a stream thread publishes to\n"
-        "                         the read-only queue. Cache-only. Default off; random per block.\n"
-        "                         VALID line ws {arm, pub, fl, cap, ring, drop}\n"
         "  --warm-reads <now|late|random>\n"
         "                         the speculative warming splits its paths by class: a key the\n"
         "                         block writes (by any transaction) warms before the reply, a\n"
@@ -732,14 +737,6 @@ void usage() {
         "                         per-address hash containers; identical witness, BAL, diff and\n"
         "                         root. default on; random: per block (a hash of its number).\n"
         "                         VALID line: rebase_acct 0/1\n"
-        "  --loop-code-ref <on|off|random>\n"
-        "                         keep a first-touched code body by reference (the backend's shared\n"
-        "                         body) in the state and the recorder instead of copying it twice in\n"
-        "                         the rebase lap, and resolve the recorder's slot record once per\n"
-        "                         account run instead of once per slot; a copy only when the backend\n"
-        "                         holds no shared body. identical witness, BAL, diff and root.\n"
-        "                         default off; random: per block (a hash of its number).\n"
-        "                         line: loop_code_ref 0/1, ser_code_copy, ser_slot_note\n"
         "  --prewarm-threads <n>  speculatively execute the block's transactions on\n"
         "                         <n> threads first, to pull its read set into\n"
         "                         memory (default 64; 0 = off)\n"
@@ -1008,20 +1005,9 @@ void usage() {
         "                         heaviest still unpublished, else when the pass reaches\n"
         "                         one. Cache fills only. Default on; random per block,\n"
         "                         VALID line nocap_ahead 0/1, us.parts nocap_ahead_txs/early/\n"
-        "                         wide/cut/skip/lat_us/jobs/drop/reads/us/cpu_us/stop_us\n"
+        "                         wide/cut/jobs/drop/reads/us/cpu_us/stop_us\n"
         "  --nocap-ahead-threads <n>\n"
         "                         its threads (default 16; nice 19, off --engine-cpu)\n"
-        "  --nocap-ahead-adapt <on|off|random>\n"
-        "                         which transactions are walked is learned in the run, per\n"
-        "                         recipient + selector: one that stalled the serial pass for\n"
-        "                         16 read latencies (the walkers' database reads, measured)\n"
-        "                         is walked, from the pass's start; one the workers capture\n"
-        "                         in time is not; one whose walk ended of no use is skipped\n"
-        "                         2, 4, .. 32 times. Off: any with gas limit >= min gas, the\n"
-        "                         4 heaviest from the pass's start. us.parts nocap_ahead_skip/\n"
-        "                         lat_us (default off). random: per block where\n"
-        "                         --nocap-ahead is on (own salt), VALID line nocap_adapt 0/1;\n"
-        "                         the kinds are learned on both arms' blocks\n"
         "  --nocap-ahead-wide-at <n>\n"
         "                         one shared thread runs a walk until it has queued n calls\n"
         "                         (a loop of calls), then all do; a walk still narrow\n"
@@ -1067,12 +1053,6 @@ void usage() {
         "  --warm-record-threads <n>  rewarm readers (default 8)\n"
         "  --warm-record-halflife <blocks>  score half-life (default 300)\n"
         "  --warm-record-snapshot-s <s>  snapshot period, idle only (default 600, 0 = at stop)\n"
-        "  --warm-snap-io buffered|direct|random  the snapshot's write path: buffered\n"
-        "                         (the page cache holds it, default), direct (O_DIRECT chunks,\n"
-        "                         the cache never holds it), random (a per-snapshot draw).\n"
-        "                         direct|random log io/seq per snapshot and a VALID wsn on\n"
-        "                         the 10 blocks after it; a direct write error retries the\n"
-        "                         snapshot buffered (wsfb counts them)\n"
         "  --warm-record-ahead-max <blocks>  use a record taken up to this far ahead of the\n"
         "                         store head (an unwind; rows are keys, values are re-read)\n"
         "                         (default 1536, 0 = refuse any)\n"
@@ -1162,7 +1142,6 @@ int main(int argc, char** argv) {
     bool respec_job_gas_given = false;
     bool respec_job_gas_random = false;  // --respec-job-gas random
     std::optional<Knob> rebase_acct;  // --rebase-acct: the account path's probes in the flat stores
-    std::optional<Knob> loop_code_ref;  // --loop-code-ref: first-touched code bodies and slot notes by reference
     unsigned respec_rounds = node_defaults::kRespecRounds;  // production runs 3; 2-vs-3 is a later measured step (plan step 15)
     bool respec_rounds_given = false;
     size_t node_cache_mb = node_defaults::kNodeCacheMb;
@@ -1183,7 +1162,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     unsigned early_fold_threads = 3;  // --early-fold-threads: the threads the early storage folds run on
     bool fold_parts = node_defaults::kFoldParts, fold_parts_random = false, fold_parts_given = false;  // --fold-parts
     bool fold_warm = node_defaults::kFoldWarm, fold_warm_random = false, fold_warm_given = false;    // --fold-warm
-    bool warm_stream = false, warm_stream_random = false;                         // --warm-stream
     bool warm_reads_late = false, warm_reads_random = false;                     // --warm-reads
     size_t flat_cache_mb = node_defaults::kFlatCacheMb;
     bool cache_targeted_unwind = node_defaults::kCacheTargetedUnwind;  // --cache-targeted-unwind: an unwind restores the keys it names
@@ -1230,7 +1208,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     bool extent_prefault_random = false;  // --extent-prefault random; the open-time mode stays in dbo.extent_prefault
     bool chain_warm = node_defaults::kChainWarm, chain_warm_random = false, chain_warm_given = false;  // --chain-warm
     bool nocap_ahead = node_defaults::kNocapAhead, nocap_ahead_random = false;  // --nocap-ahead
-    bool nocap_ahead_adapt = false, nocap_ahead_adapt_random = false;  // --nocap-ahead-adapt
     uint64_t nocap_ahead_threads = 16, nocap_ahead_min_gas = 1'000'000, nocap_ahead_wide_at = 32;
     bool precompile_cache = node_defaults::kPrecompileCache, precompile_cache_random = false;  // --precompile-cache
     uint64_t precompile_cache_min_gas = 50'000;
@@ -1241,7 +1218,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     double warm_record_gib = 0, warm_record_halflife = 300;
     uint32_t warm_record_threads = 8, warm_record_snapshot_s = 600;
     uint64_t warm_record_ahead_max = kWarmRecordAheadMax;
-    SnapIo warm_snap_io = SnapIo::kBuffered;  // --warm-snap-io
     bool txpool_on = true;
     BlockPipeline::Config::Bal record_bal = BlockPipeline::Config::Bal::kAuto;
     size_t txpool_max = 50000;
@@ -1374,12 +1350,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
             fold_warm_random = *k == Knob::Random;
             fold_warm_given = true;
         }
-        else if (a == "--warm-stream") {
-            const auto k = parse_knob(next("--warm-stream"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--warm-stream: on, off or random\n"); return 2; }
-            warm_stream = *k == Knob::On;
-            warm_stream_random = *k == Knob::Random;
-        }
         else if (a == "--warm-reads") {
             const std::string v = next("--warm-reads");
             if (v == "now") { warm_reads_late = false; warm_reads_random = false; }
@@ -1475,12 +1445,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--nocap-ahead-threads") {
             if (!num("--nocap-ahead-threads", nocap_ahead_threads, 1, 256)) return 2;
         }
-        else if (a == "--nocap-ahead-adapt") {
-            const auto k = parse_knob(next("--nocap-ahead-adapt"), /*allow_random=*/true);
-            if (!k) { std::fprintf(stderr, "--nocap-ahead-adapt: on, off or random\n"); return 2; }
-            nocap_ahead_adapt = *k == Knob::On;
-            nocap_ahead_adapt_random = *k == Knob::Random;
-        }
         else if (a == "--nocap-ahead-wide-at") {
             if (!num("--nocap-ahead-wide-at", nocap_ahead_wide_at, 0, 1'000'000)) return 2;
         }
@@ -1527,14 +1491,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         }
         else if (a == "--warm-record-snapshot-s") {
             if (!num("--warm-record-snapshot-s", warm_record_snapshot_s, 0, kAnyValue)) return 2;
-        }
-        else if (a == "--warm-snap-io") {
-            const auto v = snap_io_from_name(next("--warm-snap-io"));
-            if (!v) {
-                std::fprintf(stderr, "--warm-snap-io: buffered, direct or random\n");
-                return 2;
-            }
-            warm_snap_io = *v;
         }
         else if (a == "--warm-record-ahead-max") {
             if (!num("--warm-record-ahead-max", warm_record_ahead_max, 0, kAnyValue)) return 2;
@@ -1622,10 +1578,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         else if (a == "--rebase-acct") {
             rebase_acct = parse_knob(next("--rebase-acct"), true);
             if (!rebase_acct) { std::fprintf(stderr, "--rebase-acct: on, off or random\n"); return 2; }
-        }
-        else if (a == "--loop-code-ref") {
-            loop_code_ref = parse_knob(next("--loop-code-ref"), /*allow_random=*/true);
-            if (!loop_code_ref) { std::fprintf(stderr, "--loop-code-ref: on, off or random\n"); return 2; }
         }
         else if (a == "--note-after-reply") {
             note_after_reply = parse_knob(next("--note-after-reply"), true);
@@ -1924,9 +1876,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     if (chain_warm_given && (chain_warm || chain_warm_random) && prewarm_threads <= 1) {
         warn("--chain-warm has no effect without a speculative pass (--prewarm-threads above 1)");
     }
-    if ((warm_stream || warm_stream_random) && prewarm_threads <= 1) {
-        warn("--warm-stream has no effect without a speculative pass (--prewarm-threads above 1)");
-    }
     if ((warm_reads_late || warm_reads_random) && prewarm_threads <= 1) {
         warn("--warm-reads has no effect without a speculative pass (--prewarm-threads above 1)");
     }
@@ -2181,8 +2130,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.note_after_reply_random = note_after_reply == Knob::Random;
     pc.rebase_acct = knob_or(rebase_acct, node_defaults::kRebaseAcct) == Knob::On;
     pc.rebase_acct_random = rebase_acct == Knob::Random;
-    pc.loop_code_ref = loop_code_ref == Knob::On;  // default off, no node default
-    pc.loop_code_ref_random = loop_code_ref == Knob::Random;
     pc.map3_async = map3_async;
     pc.map3_async_random = map3_async_random;
     pc.fed_defer = fed_defer;
@@ -2248,8 +2195,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.precompile_cache_random = precompile_cache_random;
     pc.precompile_cache_min_gas = precompile_cache_min_gas;
     pc.nocap_ahead_wide_at = static_cast<uint32_t>(nocap_ahead_wide_at);
-    pc.nocap_ahead_adapt = nocap_ahead_adapt;
-    pc.nocap_ahead_adapt_random = nocap_ahead_adapt_random;
     pc.chain_warm_min_gas = chain_warm_min_gas;
     pc.chain_warm_chain_gas = chain_warm_chain_gas;
     pc.warm_reads_late = warm_reads_late;
@@ -2262,7 +2207,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.warm_record_halflife = warm_record_halflife;
     pc.warm_record_snapshot_s = warm_record_snapshot_s;
     pc.warm_record_ahead_max = warm_record_ahead_max;
-    pc.warm_snap_io = warm_snap_io;
     pc.parallel_account_fold = parallel_account_fold;
     pc.acct_fold_deletes = acct_fold_deletes;
     pc.witness_defer = witness_defer;
@@ -2273,8 +2217,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
     pc.fold_parts_random = fold_parts_random;
     pc.fold_warm = fold_warm;
     pc.fold_warm_random = fold_warm_random;
-    pc.warm_stream = warm_stream;
-    pc.warm_stream_random = warm_stream_random;
     pc.catchup_commit_batch = catchup_commit_batch;
     // The auto shape is the node's own choice: the bare line's default, an
     // 'auto' on the batch flag, or 'auto' on the mem-gb flag alone (which
@@ -2299,7 +2241,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("nocap_ahead", pc.nocap_ahead + 2 * pc.nocap_ahead_random);
         pr("precompile_cache", pc.precompile_cache + 2 * pc.precompile_cache_random);
         pr("precompile_cache_min_gas", pc.precompile_cache_min_gas);
-        pr("nocap_ahead_adapt", pc.nocap_ahead_adapt + 2 * pc.nocap_ahead_adapt_random);
         pr("nocap_ahead_wide_at", pc.nocap_ahead_wide_at);
         pr("code_readahead", pc.code_readahead + 2 * pc.code_readahead_random);
         pr("early_storage_fold", pc.early_storage_fold);
@@ -2329,7 +2270,6 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("prewarm_threads", pc.prewarm_threads);
         pr("read_memo", pc.read_memo + 2 * pc.read_memo_random);
         pr("rebase_acct", pc.rebase_acct + 2 * pc.rebase_acct_random);
-        pr("loop_code_ref", pc.loop_code_ref + 2 * pc.loop_code_ref_random);
         pr("respec", pc.respec);
         pr("respec_job_gas_used", pc.respec_job_gas_used + 2 * pc.respec_job_gas_random);
         pr("respec_late_sweep", pc.respec_late_sweep + 2 * pc.respec_late_sweep_random);
@@ -2349,9 +2289,7 @@ std::string cache_persist;       // --cache-persist <dir>; empty = off
         pr("spec_scout", u(pc.spec_scout));
         pr("spec_scout_miss_budget", pc.spec_scout_miss_budget);
         pr("warm_reads", pc.warm_reads_late + 2 * pc.warm_reads_random);
-        pr("warm_stream", pc.warm_stream + 2 * pc.warm_stream_random);
         pr("warm_width", pc.warm_width);
-        pr("warm_snap_io", static_cast<unsigned>(pc.warm_snap_io));
         pr("witness_defer", pc.witness_defer);
         pr("write_hash_nodes", dbo.write_hash_nodes);
         pr("verify_stub_reads", dbo.verify_stub_reads);

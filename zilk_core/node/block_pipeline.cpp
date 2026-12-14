@@ -720,8 +720,7 @@ BlockPipeline::BlockPipeline(HostDb& db, Config cfg)
             db_, WarmRecorder::Config{.dir = cfg_.warm_record, .budget_bytes = cfg_.warm_record_bytes,
                                       .threads = cfg_.warm_record_threads, .halflife_blocks = cfg_.warm_record_halflife,
                                       .snapshot_s = cfg_.warm_record_snapshot_s, .engine_cpu = cfg_.engine_cpu,
-                                      .record_ahead_max = cfg_.warm_record_ahead_max,
-                                      .snap_io = cfg_.warm_snap_io},
+                                      .record_ahead_max = cfg_.warm_record_ahead_max},
             &busy_, &pool_round_);
         const auto l = warm_rec_->start();
         sys_println(std::string{"{\"warmrec\":\"load\",\"ok\":"} + (l.ok ? "true" : "false") +
@@ -777,13 +776,9 @@ BlockPipeline::~BlockPipeline() {
     reaper_.reset();  // frees whatever blocks still wait there, before anything they refer to goes
     if (warm_rec_) {  // the commit has landed: the dump's head is the store's
         const auto d = warm_rec_->stop();
-        const std::string io = cfg_.warm_snap_io == SnapIo::kBuffered  // buffered keeps the line as it was
-                               ? std::string{}
-                               : ",\"io\":\"" + std::string{snap_io_name(d.io)} +
-                                     "\",\"seq\":" + std::to_string(d.seq) + ",\"bytes\":" + std::to_string(d.bytes);
         sys_println(std::string{"{\"warmrec\":\"dump\",\"ok\":"} + (d.ok ? "true" : "false") +
                     ",\"head\":" + std::to_string(d.head) + ",\"keys\":" + std::to_string(d.keys) +
-                    ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) + io +
+                    ",\"mib\":" + std::to_string(d.bytes >> 20) + ",\"ms\":" + std::to_string(d.ms) +
                     ",\"why\":\"" + dbtrace::json_escape(d.why) + "\"}");
     }
     // Every thread that probes or inserts (commit, batch flush, pool, rewarm) is joined:
@@ -1758,10 +1753,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         if (cfg_.rebase_acct || cfg_.rebase_acct_random) out.rebase_acct_arm = rebase_acct;
         state.set_rebase_acct(rebase_acct);
         if (!rebase_acct) probe::hit(probe::kRebaseOff);
-        // --loop-code-ref: the block's arm, before its first code read; random draws by the number.
-        const bool loop_code_ref = cfg_.loop_code_ref_random ? loop_code_ref_arm(block.header.number) : cfg_.loop_code_ref;
-        if (cfg_.loop_code_ref || cfg_.loop_code_ref_random) out.loop_code_ref_arm = loop_code_ref;
-        state.set_code_ref(loop_code_ref);
 
         // Ancestors, for BLOCKHASH and for check_root's prev-root lookup. The cache has them from the
         // previous block when its head is this block's parent (ancestor_cache.hpp); otherwise they
@@ -2019,10 +2010,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             // The pass: the block's sender chains, the workers set on the pool by the launcher thread, and
             // the barrier wait -- released when every worker has run, or at the cap (the race).
             sp.launch(*spec_lim, t_pre);
-            if (sp.stream_ring) {  // --warm-stream: the pass's own runs feed the ring
-                backend.set_key_tap(&*sp.stream_ring);
-                sp.stream_tapped = &backend;
-            }
         }
         // The speculative read set's trie paths are prefetched while the real
         // execution runs; the fold's own prefetch below then only has the
@@ -2672,16 +2659,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
         }
         note_poolsplit();  // the workers are joined: the split by the pool's warmed marks (§1.7.5)
         out.prewarm_keys = spec_jobs.size();  // after the join: workers append under jobs_mu
-        if ((cfg_.warm_stream || cfg_.warm_stream_random) && sp.t_launch1 != clock::time_point{}) {
-            const auto u32 = [](uint64_t v) { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); };
-            out.ws = BlockPipeline::Outcome::WarmStream{
-                .arm = cfg_.warm_stream || warm_stream_arm(block.header.number),
-                .pub = sp.ws_pub.load(std::memory_order_relaxed),
-                .fl = sp.ws_fl.load(std::memory_order_relaxed),
-                .cap = sp.ws_cap.load(std::memory_order_relaxed),
-                .ring = sp.ws_ring.load(std::memory_order_relaxed),
-                .drop = u32(sp.stream_ring ? sp.stream_ring->dropped() : 0)};
-        }
         {
             // The speculative warming's figures. Each thread wrote its own slot and has been joined.
             const auto sm = prefetch::summarize(sp.warm_slots, sp.t_launch0);
@@ -2739,8 +2716,6 @@ BlockPipeline::Outcome BlockPipeline::execute(Block&& block, FrontPass* front, b
             u.nocap_ahead_early = sp.nocap_stats.early;
             u.nocap_ahead_wide = sp.nocap_stats.wide;
             u.nocap_ahead_cut = sp.nocap_stats.cut;
-            u.nocap_ahead_skip = sp.nocap_stats.skipped;
-            u.nocap_ahead_lat_us = sp.nocap_stats.lat_us;
             u.nocap_ahead_jobs = sp.nocap_stats.jobs;
             u.nocap_ahead_drop = sp.nocap_stats.dropped;
             u.nocap_ahead_reads = sp.nocap_stats.reads;

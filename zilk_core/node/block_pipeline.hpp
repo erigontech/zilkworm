@@ -422,7 +422,6 @@ class BlockPipeline {
         double warm_record_halflife{300};      //!< --warm-record-halflife, blocks
         uint64_t warm_record_snapshot_s{600};   //!< --warm-record-snapshot-s, 0 = at stop only
         uint64_t warm_record_ahead_max{kWarmRecordAheadMax};  //!< --warm-record-ahead-max, blocks
-        SnapIo warm_snap_io{SnapIo::kBuffered};  //!< --warm-snap-io buffered|direct|random
         //! Called on the committing thread once a block has landed, with its
         //! number. The pool's stale sweep hangs off it.
         std::function<void(uint64_t)> after_commit;
@@ -511,10 +510,6 @@ class BlockPipeline {
         //! (every part too); a started-but-not-done fold's slots are warmed like any other account's. Random: per
         //! block, VALID line fold_warm, meter us.parts fold_warm_slots. Needs --early-storage-fold and the prefetch.
         bool fold_warm{false}, fold_warm_random{false};
-        //! --warm-stream: a worker publishes its run's new keys' paths every 32 keys inside the run (<= 4096 a run), to the
-        //! written class (the journal fills at the tx's end), and at a race cancel; the pass's own runs feed an SPSC ring that a stream thread offers to the read-only queue
-        //! (--warm-reads now only). Cache-only. Random: per block. VALID line `ws`.
-        bool warm_stream{false}, warm_stream_random{false};
         //! --warm-reads: written keys' paths warm before the reply, read-only keys' paths in a second class. now (default):
         //! both before the reply, as one queue did. late: the read-only queue waits and is drained after the reply, before
         //! --root-writes-only's after-reply check. random: per block. VALID line warm_reads 0/1; us.parts warm_ro/wr_keys/mf,
@@ -523,10 +518,6 @@ class BlockPipeline {
         //! --rebase-acct: the account path's DB-answered probes sit in the flat stores (probe_slots.hpp) instead
         //! of the nested per-address containers; random: per block, by the number, and the VALID line says which.
         bool rebase_acct{false}, rebase_acct_random{false};
-        //! --loop-code-ref: a first-touched code body is kept by reference (the backend's shared body) in the state and
-        //! the recorder instead of copied twice, and the recorder's slot note resolves the account once per run.
-        //! Random: per block, by the number, VALID line `loop_code_ref`.
-        bool loop_code_ref{false}, loop_code_ref_random{false};
         //! --p4-certain: the front pass hands the certain keys of the transactions the pool did not pre-execute
         //! -- senders, `to`s and their code, access lists, EIP-7702 targets -- to a small pool of readers that
         //! runs beside execution, ahead of the workers (certain_prefetch.hpp). Random: per block, VALID line
@@ -573,11 +564,6 @@ class BlockPipeline {
         //! A walk is run by one shared worker until it has queued this many call frames (a loop of calls), then by
         //! all of them; a walk still narrow after NocapAhead::kNarrowJobs frames is dropped. 0: wide from the start.
         uint32_t nocap_ahead_wide_at{32};
-        //! Which transactions are walked is learned in the run, per kind (recipient + selector): what the pass paid
-        //! when it ran the kind itself and what its walks did (nocap_ahead.hpp). Off (default): gas limit >= min gas.
-        //! Random: drawn per block where --nocap-ahead is on (own salt), VALID line `nocap_adapt`; the kinds are
-        //! learned on every such block, the arm only decides which transactions are walked.
-        bool nocap_ahead_adapt{false}, nocap_ahead_adapt_random{false};
         uint64_t chain_warm_min_gas{1'000'000}, chain_warm_chain_gas{8'000'000};
     };
 

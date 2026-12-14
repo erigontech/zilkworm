@@ -1166,14 +1166,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (job.out.cap_arm ? ",\"cap_arm\":" + std::to_string(*job.out.cap_arm) : std::string{}) +
                                 (job.out.cap_level ? ",\"cap_level\":" + std::to_string(*job.out.cap_level) : std::string{}) +
                                 (job.out.cap_bucket ? ",\"cap_bucket\":" + std::to_string(*job.out.cap_bucket) : std::string{}) +
-                                // --warm-stream: the arm, paths queued inside runs, flushes, runs at the cap, ring keys, drops.
-                                (job.out.ws ? ",\"ws\":{\"arm\":" + std::to_string(job.out.ws->arm ? 1 : 0) +
-                                                  ",\"pub\":" + std::to_string(job.out.ws->pub) +
-                                                  ",\"fl\":" + std::to_string(job.out.ws->fl) +
-                                                  ",\"cap\":" + std::to_string(job.out.ws->cap) +
-                                                  ",\"ring\":" + std::to_string(job.out.ws->ring) +
-                                                  ",\"drop\":" + std::to_string(job.out.ws->drop) + "}"
-                                            : std::string{}) +
                                 (job.out.srace_arm ? ",\"srace\":" + std::to_string(*job.out.srace_arm ? 1 : 0) : std::string{}) +
                                 (job.out.srace ? ",\"srace_n\":" + std::to_string(job.out.srace->n) +
                                                  ",\"srace_ser\":" + std::to_string(job.out.srace->ser) +
@@ -1212,9 +1204,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                                         : std::string{}) +
                                 (job.out.rebase_acct_arm ? ",\"rebase_acct\":" + std::to_string(*job.out.rebase_acct_arm ? 1 : 0)
                                                          : std::string{}) +
-                                (job.out.loop_code_ref_arm ? ",\"loop_code_ref\":" +
-                                                              std::to_string(*job.out.loop_code_ref_arm ? 1 : 0)
-                                                        : std::string{}) +
                                 (job.out.certain_arm ? ",\"certain\":" + std::to_string(*job.out.certain_arm ? 1 : 0)
                                                      : std::string{}) +
                                 (job.out.scout_arm ? ",\"scout\":" + std::to_string(*job.out.scout_arm ? 1 : 0)
@@ -1226,8 +1215,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 (job.out.chain_warm_arm ? ",\"chain_warm\":" + std::to_string(*job.out.chain_warm_arm ? 1 : 0)
                                                        : std::string{}) +
                                 (job.out.nocap_ahead_arm ? ",\"nocap_ahead\":" + std::to_string(*job.out.nocap_ahead_arm ? 1 : 0)
-                                                        : std::string{}) +
-                                (job.out.nocap_adapt_arm ? ",\"nocap_adapt\":" + std::to_string(*job.out.nocap_adapt_arm ? 1 : 0)
                                                         : std::string{}) +
                                 (job.out.pcache_arm ? ",\"pcache\":" + std::to_string(*job.out.pcache_arm ? 1 : 0)
                                                     : std::string{}) +
@@ -1425,8 +1412,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                            ",\"nocap_ahead_early\":" + std::to_string(job.out.us.nocap_ahead_early) +
                                            ",\"nocap_ahead_wide\":" + std::to_string(job.out.us.nocap_ahead_wide) +
                                            ",\"nocap_ahead_cut\":" + std::to_string(job.out.us.nocap_ahead_cut) +
-                                           ",\"nocap_ahead_skip\":" + std::to_string(job.out.us.nocap_ahead_skip) +
-                                           ",\"nocap_ahead_lat_us\":" + std::to_string(job.out.us.nocap_ahead_lat_us) +
                                            ",\"nocap_ahead_jobs\":" + std::to_string(job.out.us.nocap_ahead_jobs) +
                                            ",\"nocap_ahead_drop\":" + std::to_string(job.out.us.nocap_ahead_drop) +
                                            ",\"nocap_ahead_reads\":" + std::to_string(job.out.us.nocap_ahead_reads) +
