@@ -732,11 +732,11 @@ ByteView DirectState::peek_code(const evmc::address& addr) noexcept {
     }
     if (db_ == nullptr) return {};
     std::shared_ptr<const Bytes> held;
-    const ByteView code = db_->get_code(ch, code_ref_ ? &held : nullptr);
+    const ByteView code = db_->get_code(ch, &held);
     if (!code.empty()) {
         acc.code_from_db = true;
         acc.code_bytes = code;
-        acc.code_held = std::move(held);  // --loop-code-ref: commit keeps this instead of copying the view
+        acc.code_held = std::move(held);  // commit keeps this instead of copying the view
         j.code_index.emplace(ch, static_cast<uint32_t>(&acc - j.accs.data()));
     }
     return code;
@@ -809,7 +809,7 @@ void DirectState::commit_probe_journal_nested_() noexcept {
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
         const PartTimer copy_timer{probe_meter_};
-        if (acc.code_held != nullptr) {  // --loop-code-ref: the backend's shared body, kept by the recorder and the state
+        if (acc.code_held != nullptr) {  // the backend's shared body, kept by the recorder and the state
             if (recorder_ != nullptr) recorder_->note_code_owned(acc.code_hash, acc.code_held);
             host_code_cache_.try_emplace(acc.code_hash, acc.code_held);
         } else {
@@ -862,17 +862,12 @@ void DirectState::commit_probe_journal_flat_() noexcept {
         if (!acc_leaf->probe(s.key, s.value)) continue;  // recorded on its first touch
         if (recorder_ != nullptr) {
             const PartTimer note_timer{probe_meter_};
-            if (code_ref_) {
-                // --loop-code-ref: the probed mark is the block's first-touch gate, so the recorder's set has nothing left
-                // to dedupe: its record is resolved once per run instead of once per slot.
-                if (!run_begun) {
-                    recorder_->note_storage_run_begin(addr);
-                    run_begun = true;
-                }
-                recorder_->note_storage_run(addr, s.key, s.value);
-            } else {
-                recorder_->note_storage(addr, s.key, s.value);
+            // The probed mark is the block's first-touch gate: the recorder resolves the account once per run.
+            if (!run_begun) {
+                recorder_->note_storage_run_begin(addr);
+                run_begun = true;
             }
+            recorder_->note_storage_run(addr, s.key, s.value);
             if (probe_meter_) {
                 probe_slot_note_ns_ += note_timer.ns();
                 ++probe_slot_notes_;
@@ -884,7 +879,7 @@ void DirectState::commit_probe_journal_flat_() noexcept {
     for (const auto& acc : j.accs) {
         if (!acc.code_from_db) continue;
         const PartTimer copy_timer{probe_meter_};
-        if (acc.code_held != nullptr) {  // --loop-code-ref: the backend's shared body, kept by the recorder and the state
+        if (acc.code_held != nullptr) {  // the backend's shared body, kept by the recorder and the state
             if (recorder_ != nullptr) recorder_->note_code_owned(acc.code_hash, acc.code_held);
             host_code_cache_.try_emplace(acc.code_hash, acc.code_held);
         } else {

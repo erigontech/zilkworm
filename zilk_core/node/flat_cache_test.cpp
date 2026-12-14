@@ -1900,7 +1900,7 @@ TEST_CASE("DbHostBackend with the flat cache answers what it answers without, an
     }
 }
 
-TEST_CASE("get_code hands back the shared body it serves (--loop-code-ref), and none when it holds none",
+TEST_CASE("get_code hands back the shared body it serves, and none when it holds none",
           "[node][flatcache][hostdb]") {
     // The port's promise for the state's code-by-reference: the shared body behind the view, handed out only when the
     // backend has one, and the very object the cache keeps -- so that keeping it is keeping the same bytes.

@@ -44,17 +44,13 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     X(kWarmReadsSalt, 0x4f1bbcd6c0e7a2d3ull) \
     X(kExtentPrefaultSalt, 0x7e2a91c4b3d6508full) \
     X(kReadMemoSalt, 0x3a8f05c5d1b7e94dull) \
-    X(kLoopCodeRefSalt, 0x58cb4e2d7f109a61ull) \
     X(kExecStartCapSalt, 0x6a09e667f3bcc909ull) \
     X(kCapAdaptSalt, 0xbb92f421d766b8f7ull) \
     X(kCapAdaptAbSalt, 0x3189275bf169f598ull) \
     X(kPassAheadSalt, 0x1d8e4e27c47d124full) \
-    X(kWarmSnapIoSalt, 0x3c9a1f7be2d86401ull) \
     X(kNocapAheadSalt, 0x6a09e667f3bcc908ull) \
-    X(kNocapAdaptSalt, 0x23628798d5272083ull) \
     X(kPrecompileCacheSalt, 0x0b5f3e8d2c71a649ull) \
-    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull) \
-    X(kWarmStreamSalt, 0x3e9a6b2d58c1f749ull)
+    X(kSweepInWaitSalt, 0x3f2c9a71d4e6058bull)
 #define Z6M_ARM_SALT_DEF(name, value) inline constexpr uint64_t name = value;
 Z6M_ARM_SALTS(Z6M_ARM_SALT_DEF)
 #undef Z6M_ARM_SALT_DEF
@@ -88,8 +84,6 @@ inline uint64_t cap_adapt_coin(uint64_t block_number) noexcept { return splitmix
 inline bool cap_adapt_ab_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kCapAdaptAbSalt) & 1) != 0;
 }
-//! --loop-code-ref random: the block's arm (1 = code bodies kept by reference).
-inline bool loop_code_ref_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kLoopCodeRefSalt) & 1) != 0; }
 //! --map3-async random: the block's arm (1 = the third round's map is filled off the engine thread).
 inline bool map3_async_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kMap3AsyncSalt) & 1) != 0; }
 //! --fed-defer random: the block's arm (1 = the fed hook's third-round supersede waits for map3_'s readers).
@@ -124,9 +118,8 @@ inline bool warm_reads_late_arm(uint64_t block_number) noexcept {
 inline bool chain_warm_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kChainWarmSalt) & 1) != 0;
 }
-//! --pass-ahead random: the block's arm (1 = the walker runs ahead of a raced tx).
+//! --nocap-ahead random: the block's arm (1 = the transactions over the floor are walked).
 inline bool nocap_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAheadSalt) & 1) != 0; }
-inline bool nocap_adapt_arm(uint64_t block_number) noexcept { return (splitmix64(block_number ^ kNocapAdaptSalt) & 1) != 0; }
 //! --precompile-cache random: the block's arm (1 = cache used).
 inline bool precompile_cache_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kPrecompileCacheSalt) & 1) != 0;
@@ -135,10 +128,6 @@ inline bool pass_ahead_arm(uint64_t block_number) noexcept { return (splitmix64(
 //! --sweep-in-wait random: the block's arm (1 = the plan's sweep prepares the published captures in the barrier's wait).
 inline bool sweep_in_wait_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kSweepInWaitSalt) & 1) != 0;
-}
-//! --warm-stream random: the block's arm (1 = paths published inside a run).
-inline bool warm_stream_arm(uint64_t block_number) noexcept {
-    return (splitmix64(block_number ^ kWarmStreamSalt) & 1) != 0;
 }
 //! --spec-race-serial random: the block's arm (1 = the pass races).
 inline bool serial_race_arm(uint64_t block_number) noexcept {
@@ -151,10 +140,6 @@ inline bool payload_scan_arm(uint64_t request_counter) noexcept {
 //! --note-after-reply random: the block's arm (1 = the note runs after the reply).
 inline bool note_after_reply_arm(uint64_t block_number) noexcept {
     return (splitmix64(block_number ^ kNoteAfterSalt) & 1) != 0;
-}
-//! --warm-snap-io random: the snapshot's arm (1 = the direct write), drawn by its ordinal.
-inline bool warm_snap_io_arm(uint64_t seq) noexcept {
-    return (splitmix64(seq ^ kWarmSnapIoSalt) & 1) != 0;
 }
 //! --extent-prefault random: the block's advice arm, 0 = off, 1 = on, 2 = slots (ExtentPrefault).
 inline uint8_t extent_prefault_arm(uint64_t block_number) noexcept {

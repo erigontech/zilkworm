@@ -1038,7 +1038,7 @@ TEST_CASE("assemble_from_recorder refuses what the previous assembler refused, w
 
 TEST_CASE("WitnessRecorder: a shared code body is kept as note_code keeps a copy, and a run of slots notes what the set does",
           "[node][witness][recorder]") {
-    // --loop-code-ref: note_code_owned keeps the backend's body itself (no copy, the same bytes); note_storage_run_begin /
+    // note_code_owned keeps the backend's body itself (no copy, the same bytes); note_storage_run_begin /
     // note_storage_run are note_storage for a run of one account whose keys the caller's probed mark already deduplicated.
     Gen g{1717};
     WitnessRecorder copied, owned;

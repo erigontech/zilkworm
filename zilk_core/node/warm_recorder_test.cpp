@@ -81,88 +81,18 @@ void set_file_head(const std::filesystem::path& f, uint64_t head) {
 
 }  // namespace
 
-TEST_CASE("warmrec --warm-snap-io: buffered and direct write the same bytes; random draws per snapshot", "[node][warmrec]") {
-    TempDb tmp{"wr_snapio"};
-    auto db = open_db(tmp);
-    fill(*db, 4, 0);
-    const auto file_bytes = [](const std::filesystem::path& f) {
-        std::ifstream in{f, std::ios::binary};
-        return std::vector<uint8_t>{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
-    };
-    const auto dump_once = [&](const std::filesystem::path& dir, SnapIo io) {
-        auto c = cfg_at(dir);
-        c.snap_io = io;
-        WarmRecorder r{*db, c};
-        r.start(false);
-        read_keys(*db, 3, 0, 1);
-        const auto d = r.dump();
-        REQUIRE(d.ok);
-        const auto bytes = file_bytes(dir / "keys.wrec");
-        r.stop();
-        return std::pair{d, bytes};
-    };
-    SECTION("buffered and direct: the same bytes, the mode in the Dump") {
-        TempDir b_dir, d_dir;
-        const auto [b, bb] = dump_once(b_dir.path, SnapIo::kBuffered);
-        const auto [d, bd] = dump_once(d_dir.path, SnapIo::kDirect);
-        CHECK(b.io == SnapIo::kBuffered);
-        CHECK(d.io == SnapIo::kDirect);
-        CHECK(bb == bd);
-        CHECK(bb.size() == b.bytes);
-        CHECK(bb.size() == d.bytes);
-        for (const auto* dir : {&b_dir.path, &d_dir.path}) {  // both load back
-            WarmRecorder r{*db, cfg_at(*dir)};
-            const auto l = r.start(false);
-            CHECK(l.ok);
-            CHECK(l.keys == 3);
-            (void)r.stop();
-        }
-    }
-    SECTION("random: one draw per snapshot, its own coin") {
-        TempDir dir;
-        auto c = cfg_at(dir.path);
-        c.snap_io = SnapIo::kRandom;
-        WarmRecorder r{*db, c};
-        r.start(false);
-        read_keys(*db, 1, 0, 1);
-        bool seen_buffered = false, seen_direct = false;
-        for (uint64_t i = 0; i < 8; ++i) {
-            const auto d = r.dump();
-            REQUIRE(d.ok);
-            CHECK(d.seq == i);
-            CHECK(d.io == (warm_snap_io_arm(i) ? SnapIo::kDirect : SnapIo::kBuffered));
-            if (d.io == SnapIo::kDirect) seen_direct = true;
-            else seen_buffered = true;
-        }
-        CHECK(seen_buffered);
-        CHECK(seen_direct);
-        (void)r.stop();
-    }
-    SECTION("names") {
-        CHECK(snap_io_from_name("buffered") == SnapIo::kBuffered);
-        CHECK(snap_io_from_name("direct") == SnapIo::kDirect);
-        CHECK(snap_io_from_name("random") == SnapIo::kRandom);
-        CHECK(!snap_io_from_name("Buffered"));
-        CHECK(!snap_io_from_name(""));
-        CHECK(std::string{snap_io_name(SnapIo::kDirect)} == "direct");
-        CHECK(std::string{snap_io_name(SnapIo::kRandom)} == "random");
-    }
-}
-
 TEST_CASE("warmrec a snapshot killed mid-write leaves the previous good record", "[node][warmrec]") {
     TempDb tmp{"wr_snapkill"};
     auto db = open_db(tmp);
     fill(*db, 3, 0);
     TempDir dir;
     auto c = cfg_at(dir.path);
-    c.snap_io = SnapIo::kDirect;
     {
         WarmRecorder r{*db, c};
         r.start(false);
         read_keys(*db, 3, 0, 1);
         const auto d = r.dump();
         REQUIRE(d.ok);
-        CHECK(d.io == SnapIo::kDirect);
     }  // the destructor's stop dumps again: the final name holds a whole record
     const auto f = dir.path / "keys.wrec";
     const auto good = [&] {
@@ -182,76 +112,6 @@ TEST_CASE("warmrec a snapshot killed mid-write leaves the previous good record",
         CHECK(l.keys == 3);
         (void)r.stop();
     }
-}
-
-TEST_CASE("warmrec wsn names the last snapshot's mode on the 10 blocks after it", "[node][warmrec]") {
-    TempDb tmp{"wr_wsn"};
-    auto db = open_db(tmp);
-    fill(*db, 2, 0);
-    TempDir dir;
-    for (const auto io : {SnapIo::kBuffered, SnapIo::kDirect, SnapIo::kRandom}) {
-        auto c = cfg_at(dir.path);
-        c.snap_io = io;
-        WarmRecorder r{*db, c};
-        r.start(false);
-        read_keys(*db, 2, 0, 1);
-        r.set_height(100);
-        CHECK(r.json().find("\"wsn\"") == std::string::npos);  // no snapshot yet
-        const auto d = r.dump();
-        REQUIRE(d.ok);
-        for (uint64_t h = 101; h <= 100 + kWarmSnapIoSpan; ++h) {
-            r.set_height(h);
-            const std::string j = r.json();
-            const bool want = io != SnapIo::kBuffered;
-            CHECK((j.find("\"wsn\"") != std::string::npos) == want);
-            if (want) CHECK(j.find(std::string{"\"wsn\":\""} + snap_io_name(d.io) + "\"") != std::string::npos);
-        }
-        r.set_height(100 + kWarmSnapIoSpan + 1);
-        CHECK(r.json().find("\"wsn\"") == std::string::npos);
-        // each later snapshot publishes its own mode and window together (random: direct at seq 2)
-        for (const uint64_t at : {uint64_t{300}, uint64_t{400}}) {
-            r.set_height(at);
-            const auto dn = r.dump();
-            REQUIRE(dn.ok);
-            for (uint64_t h = at + 1; h <= at + kWarmSnapIoSpan; ++h) {
-                r.set_height(h);
-                const std::string j = r.json();
-                const bool want = io != SnapIo::kBuffered;
-                CHECK((j.find("\"wsn\"") != std::string::npos) == want);
-                if (want) CHECK(j.find(std::string{"\"wsn\":\""} + snap_io_name(dn.io) + "\"") != std::string::npos);
-            }
-            r.set_height(at + kWarmSnapIoSpan + 1);
-            CHECK(r.json().find("\"wsn\"") == std::string::npos);
-        }
-        (void)r.stop();
-    }
-}
-
-TEST_CASE("warmrec a failed direct write retries that snapshot buffered", "[node][warmrec]") {
-    TempDb tmp{"wr_snapiofail"};
-    auto db = open_db(tmp);
-    fill(*db, 100, 0);  // > 4096 B of records, so the aligned body writes and the forced failure lands on one
-    TempDir dir;
-    auto c = cfg_at(dir.path);
-    c.snap_io = SnapIo::kDirect;
-    c.snap_direct_fail_at = 0;  // the first chunk's write fails (ENOSPC)
-    WarmRecorder r{*db, c};
-    r.start(false);
-    read_keys(*db, 100, 0, 1);
-    r.set_height(200);
-    const auto d = r.dump();
-    REQUIRE(d.ok);  // the snapshot still lands, buffered
-    CHECK(d.io == SnapIo::kBuffered);  // the mode actually used
-    r.set_height(201);
-    const std::string j = r.json();
-    CHECK(j.find("\"wsn\":\"buffered\"") != std::string::npos);
-    CHECK(j.find("\"wsfb\":1") != std::string::npos);
-    c.snap_direct_fail_at = -1;
-    WarmRecorder r2{*db, c};  // a whole record: every key loads back
-    const auto l = r2.start(false);
-    CHECK(l.ok);
-    CHECK(l.keys == 100);
-    (void)r2.stop();
 }
 
 TEST_CASE("warmrec records backend reads, cache hits too, and ranks by decayed score", "[node][warmrec]") {
