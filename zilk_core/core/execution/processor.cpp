@@ -65,6 +65,11 @@ namespace {
     template <class F>
     AtExit(F) -> AtExit<F>;
 
+    //! ns since t0 less the one clock read the interval holds
+    uint64_t net_ns(WsClock::time_point t0) noexcept {
+        const uint64_t ns = ns_since(t0);
+        return ns > clock_read_ns() ? ns - clock_read_ns() : 0;
+    }
     //! The written-set shadow over one check: counts every key; on a sampled check (`timed`) also charges the eligible
     //! keys' stretches, one clock read per eligibility edge (SerialStats::Wset).
     class WsetClock {
@@ -114,7 +119,8 @@ namespace {
             in_ = false;
         }
         void charge(WsClock::time_point now) noexcept {
-            const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - t_).count());
+            const auto raw = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - t_).count());
+            const uint64_t ns = raw > clock_read_ns() ? raw - clock_read_ns() : 0;  // the stretch holds one clock read
             w_->elig_ns += ns;
             if (round_) w_->r_ns += ns;
             if (code_) w_->code_ns += ns;
@@ -454,7 +460,8 @@ bool ExecutionProcessor::capture_holds(const TxCapture& cap, const Transaction& 
         for (size_t i = 0; i < cap.accounts.size() && wk < n; ++i) hits += elig_acc(cap.accounts[i].addr);
         for (size_t i = 0; i < cap.slots.size() && wk < n; ++i) hits += elig_slot(cap.slots[i].addr, cap.slots[i].key);
         for (size_t i = 0; i < cap.codes.size() && wk < n; ++i) hits += elig_acc(cap.codes[i]);
-        ws->pre_ns += ns_since(t0) + 2 * clock_read_ns();
+        ws->pre_ns += net_ns(t0);
+        ws->clk_ns += 2 * clock_read_ns();
         ws->s_post += hits;
     }};
     WsetClock wclock{ws, wset_round_, timed};  // after `loops`: closes before the lap's mark
@@ -636,7 +643,8 @@ void ExecutionProcessor::apply_state_diff(const evmone::state::StateDiff& diff) 
         }
         if (timed) {
             ++w->s_applies;
-            w->note_ns += ns_since(t0) + 2 * clock_read_ns();
+            w->note_ns += net_ns(t0);
+            w->clk_ns += 2 * clock_read_ns();
         }
     }
 #endif
