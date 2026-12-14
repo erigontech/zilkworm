@@ -476,13 +476,8 @@ struct Outcome {
     //! --exec-start-cap random|adapt|adapt-ab: the arm (0 adapt-ab's fixed arm, 1 random, 2 adapt), the level's
     //! index (0..3) and the block's gas bucket (0..7); unset under the fixed mode.
     std::optional<uint8_t> cap_arm, cap_level, cap_bucket;
-    //! The block's late-sweep arm under --respec-late-sweep random; unset otherwise.
     //! The engine's reads the block memo answered; the workers' entries in it.
     uint32_t memo_hits{0}, memo_puts{0};
-    //! The block's --map3-async random arm; unset otherwise.
-    //! The block's --fed-defer random arm; unset otherwise.
-    //! The block's --fixed-off-path random arm; unset otherwise.
-    //! The block's --respec-job-gas random arm (1 = used); unset otherwise.
     //! The block's --fold-parts arm when the flag is on or random and the early folds ran; unset otherwise.
     std::optional<bool> fold_parts_arm;
     //! The block's --fold-warm arm when the flag is on or random and the early folds ran; unset otherwise.
@@ -511,7 +506,6 @@ struct Outcome {
         uint64_t ser_us{0}, wkr_us{0};
     };
     std::optional<SerialRace> srace;
-    //! The block's --pass-ahead random arm; unset otherwise.
     //! --pass-ahead armed on this block (ReuseTable::PassAhead): walkers, captures made, kept / over gas (not run), runs
     //! the pass overtook, times it overtook the walker, the pass's checks held / failed, the walkers' wall time (us).
     struct PassAhead {
