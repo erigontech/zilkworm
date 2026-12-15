@@ -63,7 +63,6 @@ inline constexpr bool kPrefetchSkipWarmed = true;
 inline constexpr bool kPoolFillKeep = true;
 inline constexpr bool kCacheTargetedUnwind = true;
 inline constexpr bool kReadMemo = true;  // 12-11 judge2: -1.49 ms/blk of the CL-visible total [95% -2.64,-0.30]
-inline constexpr uint32_t kExecStartCapUs = 2000;  // the race's cap when no cap is set (demote fills it)
 inline constexpr AbsenceFilter::Mode kAbsentFilter = AbsenceFilter::Mode::kOn;
 inline constexpr bool kPayloadScan = true;      // EngineApi::set_payload_scan, not Config
 inline constexpr bool kSharedCodeCache = true;  // process-wide: silkworm::set_shared_code_cache
@@ -124,10 +123,7 @@ inline void demote(BlockPipeline::Config& pc, unsigned parallel_folds) noexcept 
         probe::hit(probe::kDemote);
     }
     if (!pc.spec_race) pc.spec_race_reexec_max_gas = 0;
-    // random and adapt draw their own cap; adapt-ab's fixed arm keeps the race's default.
-    if (pc.exec_start_cap != CapMode::kRandom && pc.exec_start_cap != CapMode::kAdapt && pc.spec_race &&
-        !pc.exec_start_cap_us)
-        pc.exec_start_cap_us = kExecStartCapUs;
+    if (pc.spec_race && !pc.exec_start_cap_us) pc.exec_start_cap_us = kExecStartCapUs;
     if (pc.root_writes_only && !pc.witness_defer && pc.emit_witness) {
         pc.root_writes_only = false;
         probe::hit(probe::kDemote);

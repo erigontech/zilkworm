@@ -38,7 +38,6 @@
 #include <zilk_core/core/protocol/validation.hpp>  // pre_validate_transaction
 #include <zilk_core/core/types/block.hpp>
 #include <zilk_core/core/types/transaction.hpp>
-#include <zilk_core/node/cap_adapt.hpp>
 #include <zilk_core/node/nocap_ahead.hpp>
 #include <zilk_core/node/arm_draw.hpp>
 #include <zilk_core/node/block_pipeline.hpp>  // BlockPipeline (Config, TestHooks, Outcome), AncestorSet
@@ -196,7 +195,7 @@ struct SpecPass {
              std::vector<evmc::bytes32>& skip_source, std::vector<prefetch::PathJob>& jobs,
              std::optional<SpecChains>& chains, prefetch::NodeCache& cache, std::optional<silkworm::ReuseTable>& table,
              std::optional<prefetch::WarmQueue>& queue, std::optional<prefetch::WarmQueue>& queue_late,
-             std::optional<silkworm::RespecRun>& rerun, CapAdapt& cap_adapt_ref,
+             std::optional<silkworm::RespecRun>& rerun,
              const std::shared_ptr<const AncestorSet>& ancestors, const HostDb::Overlay* overlay_p)
         : prewarm_launcher{launcher},
           respec_launcher{respec_thread},
@@ -207,7 +206,6 @@ struct SpecPass {
           block{blk},
           flat_reader{flat},
           out{outcome},
-          cap_adapt{cap_adapt_ref},
           shared{cross_cache},
           skip_prewarm{skip_source},
           spec_jobs{jobs},
@@ -253,7 +251,7 @@ struct SpecPass {
 
     //! The pass: the block's sender chains and what the workers are given (spec_chains.hpp), the launcher
     //! thread that sets the pool on them, and the barrier wait -- released when every worker has run, or at
-    //! the cap (the race: --exec-start-cap-us, --spec-race). The caller judged the block worth speculating
+    //! the cap (the race releases it there). The caller judged the block worth speculating
     //! (`lim`).
     void launch(const SpecLimits& lim, clock::time_point t_pre);
 
@@ -338,7 +336,6 @@ struct SpecPass {
     Block& block;
     const FlatCache::Reader& flat_reader;
     BlockPipeline::Outcome& out;
-    CapAdapt& cap_adapt;  //!< --exec-start-cap adapt: the pipeline's learning state, carried across blocks
     prefetch::SharedNodeCache* shared{nullptr};  //!< the cross-block cache, or null (the warming reads it, so does the prefetch)
     std::vector<evmc::bytes32>& skip_prewarm;  //!< the pipeline's queue of heads already warmed (the launch consumes it)
     std::vector<prefetch::PathJob>& spec_jobs;  //!< the workers' read set (prefetch consumes it after the join)

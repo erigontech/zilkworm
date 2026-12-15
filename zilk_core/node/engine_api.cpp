@@ -1165,12 +1165,6 @@ void EngineApi::print_valid_line(const NoteJob& job) {
                                 ",\"prewarm_keys\":" + std::to_string(job.out.prewarm_keys) +
                                 ",\"spec_left\":" + std::to_string(job.out.spec_left) +
                                 (job.out.exec_cap_us ? ",\"cap_us\":" + std::to_string(*job.out.exec_cap_us) : std::string{}) +
-                                // --exec-start-cap random|adapt|adapt-ab: the arm (1 random, 2 adapt or adapt-ab's adapt arm,
-                                // 0 adapt-ab's fixed arm), the level (0..3; the fixed arm prints its 2000 us control's 3)
-                                // and the gas bucket (0..7).
-                                (job.out.cap_arm ? ",\"cap_arm\":" + std::to_string(*job.out.cap_arm) : std::string{}) +
-                                (job.out.cap_level ? ",\"cap_level\":" + std::to_string(*job.out.cap_level) : std::string{}) +
-                                (job.out.cap_bucket ? ",\"cap_bucket\":" + std::to_string(*job.out.cap_bucket) : std::string{}) +
                                 (job.out.srace ? ",\"srace_n\":" + std::to_string(job.out.srace->n) +
                                                  ",\"srace_ser\":" + std::to_string(job.out.srace->ser) +
                                                  ",\"srace_wkr\":" + std::to_string(job.out.srace->wkr) +

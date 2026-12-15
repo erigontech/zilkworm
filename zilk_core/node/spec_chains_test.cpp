@@ -2303,11 +2303,11 @@ TEST_CASE("BlockPipeline: --respec-late-sweep: late_on lands the same state root
     }
 }
 
-TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once; every block is the control's",
+TEST_CASE("BlockPipeline: exec_start_cap_us 0 releases the serial pass at once; every block is the control's",
           "[node][spec][pipeline][race][cap]") {
     CHECK_FALSE(BlockPipeline::Config{}.exec_start_cap_us.has_value());
-    // One monster (its hook holds it 40 ms) and three light transactions. The default race cap holds the pass 4 ms
-    // for the workers; --exec-start-cap-us 0 does not hold it at all. Respec rigs run the plan on what has published.
+    // One monster (its hook holds it 40 ms) and three light transactions. The default race cap holds the pass 2 ms
+    // for the workers; exec_start_cap_us 0 does not hold it at all. Respec rigs run the plan on what has published.
     Rigs rigs;
     rigs.add("cap_ctl", {.workers = 4, .reuse = 2, .race = true});
     rigs.add("cap_us0", {.workers = 4, .reuse = 2, .race = true, .exec_start_cap_us = 0});
@@ -2331,7 +2331,7 @@ TEST_CASE("BlockPipeline: --exec-start-cap-us 0 releases the serial pass at once
     for (size_t k = 1; k < 4; ++k) txs.push_back(make_tx(senders[k], 0, acct(9500 + k)));
     const auto outs = rigs.run_valid({}, txs);
     INFO("prewarm us: ctl " << outs[0].us.prewarm << ", cap0 " << outs[1].us.prewarm);
-    CHECK(outs[0].us.prewarm >= 4'000);
+    CHECK(outs[0].us.prewarm >= 2'000);
     CHECK(outs[1].us.prewarm < 4'000);
     CHECK(outs[4].us.prewarm < 4'000);
     CHECK(outs[5].us.prewarm < 4'000);
