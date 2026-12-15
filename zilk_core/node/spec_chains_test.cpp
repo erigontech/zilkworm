@@ -1884,7 +1884,7 @@ TEST_CASE("BlockPipeline: --spec-race releases the serial pass at the cap, and t
           "[node][spec][pipeline][race]") {
     // One sender's chain of forty transfers, every first read of a row a cold 1.5 ms: the chain is the pass's
     // straggler, some sixty milliseconds. Waiting for it, as the control does, holds the serial pass back for all
-    // of it. The race releases the pass at the cap -- 4 ms here, what the flag defaults to when no cap is asked
+    // of it. The race releases the pass at the cap -- 2 ms here (kExecStartCapUs), the default when no cap is asked
     // for -- and it takes the captures as they are published, waits (within its budget) for the one being made,
     // and runs the rest itself. Whatever it did, the block is the control's: same root, witness, post-state and
     // header, round after round.
@@ -2056,8 +2056,8 @@ TEST_CASE("BlockPipeline: --respec-late-sweep beside the race: the block is the 
     // slots -- so every call from the second of its chain on reads what a call of another chain, three earlier,
     // wrote over the parent's zero, and a prediction has a conflict to find wherever the captures are when it
     // looks (a slot stays at 1 once set, so the slots must be fresh every block for the stale reads to be there).
-    // Each speculated call takes 1.2 ms (the held worker, the run probe), so the plan at the 4 ms release sees the
-    // first two calls of every chain and the rest publish beside the pass -- while its cursor is still behind
+    // Each speculated call takes 1.2 ms (the held worker, the run probe), so the plan at the 2 ms release sees only the
+    // first call of every chain and the rest publish beside the pass -- while its cursor is still behind
     // them. Whatever the sweep does, the block is the control's: root, witness, BAL and post-state
     // alike.
     Rigs rigs;

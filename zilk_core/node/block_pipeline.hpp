@@ -324,7 +324,7 @@ class BlockPipeline {
         //! and compare; changes nothing), 2 = apply (a capture whose every
         //! observation still holds is applied instead of executed).
         uint8_t reuse_mode{0};
-        //! With reuse on (--reuse-speculation on): release the serial pass at the barrier's cap (exec_start_cap_us, 4 ms when it is unset) instead of waiting for every worker, and let it run beside the workers still
+        //! With reuse on (--reuse-speculation on): release the serial pass at the barrier's cap (exec_start_cap_us, kExecStartCapUs = 2 ms when it is unset) instead of waiting for every worker, and let it run beside the workers still
         //! going: it takes each capture as it is published, waits -- at most spec_race_wait_us, and
         //! spec_race_budget_us in all for a block -- for one that is still being made (ReuseTable::capture_for_serial),
         //! and executes what no worker has begun. What the workers go on to publish behind it is never read. The
