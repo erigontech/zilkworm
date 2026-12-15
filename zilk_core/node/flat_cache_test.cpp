@@ -3494,6 +3494,7 @@ TEST_CASE("BlockPipeline with --root-writes-only: the same blocks end as they do
             INFO("block " << number + 1 << ": " << b.validation_error);
             REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
             REQUIRE(on.pipe->sync());  // the background commit (and the witness it builds)
+            REQUIRE(off.pipe->sync());  // async: off's rows below are read once its commit has landed
             ++number;
             CHECK(b.state_root == a.state_root);
             CHECK(on.header(number) == off.header(number));
@@ -5909,6 +5910,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: the same blocks end as they 
         INFO("block " << number + 1 << ": " << b.validation_error);
         REQUIRE(b.status == BlockPipeline::Outcome::Status::kValid);
         REQUIRE(rig.on.pipe->sync());
+        REQUIRE(rig.off.pipe->sync());  // async: off's rows below are read once its commit has landed
         ++number;
         CHECK(b.state_root == a.state_root);
         CHECK(rig.on.header(number) == rig.off.header(number));
@@ -6026,6 +6028,7 @@ TEST_CASE("BlockPipeline with --early-storage-fold: a wrong early fold re-runs t
         on.hooks.early_fold_wrong_root = wrong;
         auto b = on.pipe->execute(make_gas_block(parent, w, txs, used, probe.state_root));
         REQUIRE(on.pipe->sync());
+        REQUIRE(off.pipe->sync());  // async: the next run's header read waits on this commit
         ++number;
         return b;
     };
