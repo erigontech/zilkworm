@@ -9,6 +9,7 @@ import traceback
 import urllib.request
 
 import ranges
+from loops import forever
 
 POST_BATCH = "0xe4a480e4"  # postAndVerifyBatch selector
 ROLLUPS = "0xef678d27"     # rollups(uint64)
@@ -204,6 +205,7 @@ class Recorder:
                             proof_systems=json.dumps(systems) if systems else None, gas_used=int(rc["gasUsed"], 16),
                             calldata_bytes=(len(tx["input"]) - 2) // 2, terminal_hash=root, first_block=first, last_block=last,
                             source=None if hit else "l1")
+                db.commit()  # no write lock across the next RPC
             self.kv_set(db, "cursor:l1", {"genesis": genesis, "next": n + 1})
             db.commit()
 
@@ -276,11 +278,7 @@ class Recorder:
             db.close()
 
     def start(self):
-        def run():
-            while True:
-                self.step()
-                time.sleep(self.cfg.get("interval_s", 5.0))
-        threading.Thread(target=run, daemon=True, name="eez").start()
+        threading.Thread(target=forever, args=("eez", self.step, self.cfg.get("interval_s", 5.0)), daemon=True, name="eez").start()
 
 
 def item(r):

@@ -1,11 +1,12 @@
 """Gnosis Chain batches in the EEZ registry on Sepolia: registry logs mapped onto the Gnosis ranges the tracker knows."""
+import functools
 import json
 import time
 import threading
-import time
 import traceback
 
 from eez import rpc
+from loops import forever
 from keccak import keccak256
 
 KEEP = 3000
@@ -28,6 +29,7 @@ def topic(sig):
     return "0x" + keccak256(sig.encode()).hex()
 
 
+@functools.lru_cache(maxsize=65536)
 def root_of(number, block_hash, state_root):
     """The rollup root of a Gnosis block: keccak256(abi.encode(uint64, bytes32, bytes32))."""
     w = lambda h: bytes.fromhex(h[2:].rjust(64, "0"))
@@ -81,28 +83,26 @@ class Feed:
         flt = {"address": c["registry"], "fromBlock": hex(n), "toBlock": hex(to),
                "topics": [[topic(EXEC_SIG), topic(ROOT_SIG)], "0x%064x" % int(c["rollup_id"])]}
         logs = rpc(url, "eth_getLogs", [flt], timeout=20)
-        stamps = {}
+        stamps, rows, root0 = {}, [], None
+        have = db.execute("SELECT 1 FROM eez_gnosis_kv WHERE name='root0'").fetchone() or db.execute("SELECT 1 FROM eez_gnosis_event").fetchone()
         for lg in sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x["logIndex"], 16))):
             b = int(lg["blockNumber"], 16)
             if b not in stamps:
                 blk = rpc(url, "eth_getBlockByNumber", [hex(b), False])
                 stamps[b] = int(blk["timestamp"], 16) if blk else None
-            if not db.execute("SELECT 1 FROM eez_gnosis_kv WHERE name='root0'").fetchone() and not db.execute("SELECT 1 FROM eez_gnosis_event").fetchone():
-                r0 = rpc(url, "eth_call", [{"to": c["registry"], "data": ROLLUPS + "%064x" % int(c["rollup_id"])}, hex(b - 1)])
-                db.execute("INSERT OR REPLACE INTO eez_gnosis_kv VALUES('root0', ?)", ("0x" + r0[66:130],))
+            if not have and root0 is None:
+                root0 = "0x" + rpc(url, "eth_call", [{"to": c["registry"], "data": ROLLUPS + "%064x" % int(c["rollup_id"])}, hex(b - 1)])[66:130]
             rc = rpc(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
-            db.execute("INSERT OR REPLACE INTO eez_gnosis_event VALUES(?,?,?,?,?,?,?,?)",
-                       (b, int(lg["logIndex"], 16), "batch" if lg["topics"][0] == topic(EXEC_SIG) else "anchor", lg["transactionHash"].lower(),
-                        "0x" + lg["data"][2:66], stamps[b], int(rc["gasUsed"], 16), (rc.get("from") or "").lower()))
+            rows.append((b, int(lg["logIndex"], 16), "batch" if lg["topics"][0] == topic(EXEC_SIG) else "anchor", lg["transactionHash"].lower(),
+                         "0x" + lg["data"][2:66], stamps[b], int(rc["gasUsed"], 16), (rc.get("from") or "").lower()))
+        if root0:
+            db.execute("INSERT OR REPLACE INTO eez_gnosis_kv VALUES('root0', ?)", (root0,))
+        db.executemany("INSERT OR REPLACE INTO eez_gnosis_event VALUES(?,?,?,?,?,?,?,?)", rows)
         db.execute("INSERT OR REPLACE INTO eez_gnosis_kv VALUES('next', ?)", (str(to + 1),))
         self.state["l1_block_read"] = to
 
     def start(self):
-        def run():
-            while True:
-                self.step()
-                time.sleep(self.cfg.get("interval_s", 5.0))
-        threading.Thread(target=run, daemon=True, name="eez-gnosis").start()
+        threading.Thread(target=forever, args=("eez-gnosis", self.step, self.cfg.get("interval_s", 5.0)), daemon=True, name="eez-gnosis").start()
 
 
 def known_roots(db, from_block=None):

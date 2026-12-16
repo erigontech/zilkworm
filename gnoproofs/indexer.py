@@ -16,6 +16,7 @@ from beacon_blocks import Beacon  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ranges  # noqa: E402
 from keccak import keccak256, selector  # noqa: E402
+from loops import forever  # noqa: E402
 
 GRACE_S = 120
 SCAN_MARGIN = 64  # L1 blocks: a retired contract is scanned this far past its retirement; also the settlement recheck depth
@@ -890,20 +891,21 @@ class Indexer:
             return
         logs = rpc(self.anvil, "eth_getLogs", [{"fromBlock": hex(last + 1), "toBlock": hex(latest), "address": addr,
                                                  "topics": RANGE_TOPICS}])
-        times = {}
+        times, rows = {}, []
         for lg in logs:
             bn = hexint(lg["blockNumber"])
             if bn not in times:
                 times[bn] = hexint(rpc(self.anvil, "eth_getBlockByNumber", [hex(bn), False])["timestamp"])
             rc = rpc(self.anvil, "eth_getTransactionReceipt", [lg["transactionHash"]])
             w, agg, ps = range_log_fields(lg)
-            db.execute("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
-                anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
-                gas_used,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            rows.append((
                 lg["transactionHash"].lower(), addr, bn, hexint(lg["logIndex"]), times[bn],
                 int(lg["topics"][1], 16), int(lg["topics"][2], 16), "0x" + w[0], "0x" + w[1], "0x" + w[2],
                 agg, ps, hexint(rc["gasUsed"]) if rc else None,
                 "confirmed" if rc and hexint(rc["status"]) == 1 else "failed"))
+        db.executemany("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
+            anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
+            gas_used,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", rows)
         self.cur_set(db, name, latest)
 
     # every contract the loop deployed: deployments.jsonl, else live/old/*.json and deployment.json
@@ -1096,6 +1098,7 @@ class Indexer:
                 return
             c["from_block"] = hexint(rc["blockNumber"])
             db.execute("UPDATE contract SET deploy_block=? WHERE chain_id=? AND address=?", (c["from_block"], c["chain_id"], c["address"]))
+            db.commit()
         last = self.cur_get(db, name, c["from_block"] - 1)
         if c.get("retired") and self.scan_finished(db, c, last, latest, time.time()):
             return
@@ -1104,6 +1107,7 @@ class Indexer:
             to = min(latest, last + step)
             logs = rpc(url, "eth_getLogs", [{"fromBlock": hex(last + 1), "toBlock": hex(to), "address": c["address"],
                                               "topics": RANGE_TOPICS}], timeout=30)
+            rows = []  # RPC reads first, one write after: no lock held across the network
             for lg in logs:
                 bn = hexint(lg["blockNumber"])
                 tm = hexint(lg["blockTimestamp"]) if lg.get("blockTimestamp") else hexint(
@@ -1111,14 +1115,15 @@ class Indexer:
                 rc = rpc(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
                 w, agg, ps = range_log_fields(lg)
                 tx = lg["transactionHash"].lower()
-                db.execute("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
-                    anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
-                    gas_used,status,chain,chain_id,explorer_url,block_hash,terminal_check) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                    coalesce((SELECT terminal_check FROM settlement WHERE tx_hash=?), 'pending'))""", (
+                rows.append((
                     tx, c["address"], bn, hexint(lg["logIndex"]), tm, int(lg["topics"][1], 16), int(lg["topics"][2], 16),
                     "0x" + w[0], "0x" + w[1], "0x" + w[2], agg, ps, hexint(rc["gasUsed"]) if rc else None,
                     "confirmed" if rc and hexint(rc["status"]) == 1 else "failed", c["chain"], c["chain_id"],
                     c["explorer_tx"].replace("<hash>", tx) if c.get("explorer_tx") else None, lg.get("blockHash"), tx))
+            db.executemany("""INSERT OR REPLACE INTO settlement(tx_hash,contract,anvil_block,log_index,anvil_time,
+                anchor_number,terminal_number,anchor_hash,terminal_hash,terminal_state_root,is_aggregate,proof_system,
+                gas_used,status,chain,chain_id,explorer_url,block_hash,terminal_check) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                coalesce((SELECT terminal_check FROM settlement WHERE tx_hash=?), 'pending'))""", rows)
             last = to
             self.cur_set(db, name, last)
             db.commit()
@@ -1150,6 +1155,7 @@ class Indexer:
                               s["terminal_number"], f"L1 block {bn} {bh} that held the RangeVerified log of transaction {s['tx_hash']} "
                               f"was replaced by {b['hash'].lower()}; the range is confirming again until the log is read on the new chain",
                               now, "reorged")
+                db.commit()
 
     def retired(self):
         return set((getattr(self, "cfg", None) or {}).get("retired_provers") or [])
@@ -1448,9 +1454,7 @@ class Indexer:
             self.state["last_tick"], self.state["tick_ms"] = time.time(), int((time.time() - t0) * 1000)
 
     def run(self):
-        while True:
-            self.tick()
-            time.sleep(self.cfg.get("interval_s", 2.0))
+        forever("indexer", self.tick, self.cfg.get("interval_s", 2.0))
 
     def start(self):
         threading.Thread(target=self.run, daemon=True, name="indexer").start()

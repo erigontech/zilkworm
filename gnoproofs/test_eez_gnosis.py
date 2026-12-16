@@ -127,6 +127,25 @@ class Feed(unittest.TestCase):
         self.assertEqual(self.run_feed(chain)["total"], 2)
         self.assertEqual(self.run_feed(chain)["total"], 2)
 
+    def test_no_write_lock_is_held_across_an_rpc_call(self):
+        chain = Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(13, 0, g.EXEC_SIG, root(119), "0xbb")])
+        free = []
+
+        def rpc(url, method, params, timeout=4):
+            other = sqlite3.connect(self.path, timeout=0, isolation_level=None)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("ROLLBACK")
+                free.append(method)
+            except sqlite3.OperationalError:
+                free.append("LOCKED " + method)
+            finally:
+                other.close()
+            return chain.rpc(url, method, params, timeout)
+        g.rpc = rpc
+        self.feed.step()
+        self.assertTrue(free and all(not m.startswith("LOCKED") for m in free), free)
+
     def test_rpc_error_keeps_cursor_and_reports_down(self):
         def bad(url, method, params, timeout=4):
             raise OSError("down")
