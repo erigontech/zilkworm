@@ -146,6 +146,26 @@ class Feed(unittest.TestCase):
         self.feed.step()
         self.assertTrue(free and all(not m.startswith("LOCKED") for m in free), free)
 
+    def test_failing_rpc_mid_scan_keeps_the_logs_read_and_resumes_there(self):
+        chain = Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(14, 0, g.EXEC_SIG, root(119), "0xbb")])
+        broken = [True]
+
+        def rpc(url, method, params, timeout=4):
+            if broken[0] and method == "eth_getTransactionReceipt" and params[0] == "0xbb":
+                raise OSError("reset")
+            return chain.rpc(url, method, params, timeout)
+        import contextlib
+        import io
+        g.rpc = rpc
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.feed.step()
+        db = connect(self.path)
+        self.assertEqual([r["block"] for r in db.execute("SELECT block FROM eez_gnosis_event")], [12])
+        self.assertEqual(db.execute("SELECT value FROM eez_gnosis_kv WHERE name='next'").fetchone()[0], "14")
+        db.close()
+        broken[0] = False
+        self.assertEqual(self.run_feed(chain)["total"], 2)
+
     def test_rpc_error_keeps_cursor_and_reports_down(self):
         def bad(url, method, params, timeout=4):
             raise OSError("down")

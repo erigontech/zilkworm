@@ -25,6 +25,15 @@ CREATE TABLE IF NOT EXISTS eez_gnosis_settlement(tx_hash TEXT PRIMARY KEY, contr
 RECENT_S = 7200  # unmatched batches older than this are not retried
 
 
+def call(url, method, params, tries=3):
+    for i in range(tries):
+        try:
+            return rpc(url, method, params, timeout=10)
+        except Exception:
+            if i == tries - 1:
+                raise
+
+
 def topic(sig):
     return "0x" + keccak256(sig.encode()).hex()
 
@@ -83,21 +92,31 @@ class Feed:
         flt = {"address": c["registry"], "fromBlock": hex(n), "toBlock": hex(to),
                "topics": [[topic(EXEC_SIG), topic(ROOT_SIG)], "0x%064x" % int(c["rollup_id"])]}
         logs = rpc(url, "eth_getLogs", [flt], timeout=20)
-        stamps, rows, root0 = {}, [], None
+        stamps, rows, root0, failed = {}, [], None, None
         have = db.execute("SELECT 1 FROM eez_gnosis_kv WHERE name='root0'").fetchone() or db.execute("SELECT 1 FROM eez_gnosis_event").fetchone()
         for lg in sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x["logIndex"], 16))):
             b = int(lg["blockNumber"], 16)
-            if b not in stamps:
-                blk = rpc(url, "eth_getBlockByNumber", [hex(b), False])
-                stamps[b] = int(blk["timestamp"], 16) if blk else None
-            if not have and root0 is None:
-                root0 = "0x" + rpc(url, "eth_call", [{"to": c["registry"], "data": ROLLUPS + "%064x" % int(c["rollup_id"])}, hex(b - 1)])[66:130]
-            rc = rpc(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
+            try:
+                if b not in stamps:
+                    blk = call(url, "eth_getBlockByNumber", [hex(b), False])
+                    stamps[b] = int(blk["timestamp"], 16) if blk else None
+                if not have and root0 is None:
+                    root0 = "0x" + call(url, "eth_call", [{"to": c["registry"], "data": ROLLUPS + "%064x" % int(c["rollup_id"])}, hex(b - 1)])[66:130]
+                rc = call(url, "eth_getTransactionReceipt", [lg["transactionHash"]])
+            except Exception as e:
+                failed = (b, e)  # keep what was read; the cursor stops at this block
+                break
             rows.append((b, int(lg["logIndex"], 16), "batch" if lg["topics"][0] == topic(EXEC_SIG) else "anchor", lg["transactionHash"].lower(),
                          "0x" + lg["data"][2:66], stamps[b], int(rc["gasUsed"], 16), (rc.get("from") or "").lower()))
-        if root0:
+        rows = [r for r in rows if not failed or r[0] < failed[0]]
+        if root0 and (rows or not failed):
             db.execute("INSERT OR REPLACE INTO eez_gnosis_kv VALUES('root0', ?)", (root0,))
         db.executemany("INSERT OR REPLACE INTO eez_gnosis_event VALUES(?,?,?,?,?,?,?,?)", rows)
+        if failed:
+            if rows:
+                db.execute("INSERT OR REPLACE INTO eez_gnosis_kv VALUES('next', ?)", (str(failed[0]),))
+                db.commit()
+            raise failed[1]
         db.execute("INSERT OR REPLACE INTO eez_gnosis_kv VALUES('next', ?)", (str(to + 1),))
         self.state["l1_block_read"] = to
 
