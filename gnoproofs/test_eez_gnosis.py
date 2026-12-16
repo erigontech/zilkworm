@@ -198,8 +198,36 @@ class Feed(unittest.TestCase):
         self.assertEqual((old["node_match"], old["node_root"], new["node_match"], old["root_before"]), (True, root(109), None, H(77)))
         f = m["follower"]
         self.assertEqual((f["matches"], f["mismatches"], f["last_range_checked"], f["l1_block_read"], f["l1_head"], f["behind_l1_blocks"],
-                          f["registry_root"], f["registry_root_matches_node"]), (1, 0, 109, 29, 50, 21, root(109), None))
+                          f["registry_root"], f["registry_root_matches_node"]), (1, 0, 109, 29, 50, 21, root(109), True))
+        self.assertFalse(f["registry_root_current"])
         self.assertEqual(f["block_source"], "Lighthouse, Engine API newPayload")
+
+    def test_follower_is_never_blank_while_a_row_is_checked_and_a_mismatch_shows(self):
+        m = self.run_feed(Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(15, 0, g.EXEC_SIG, H(99), "0xbb")]))  # newest row unknown to the node yet
+        db = connect(self.path)
+        young = g.model(db, self.cfg, self.feed.state, now=1_800_000_015 + 600)["follower"]
+        old = g.model(db, self.cfg, self.feed.state, now=1_800_000_015 + 601)["follower"]
+        self.assertEqual((m["follower"]["registry_root_matches_node"], young["registry_root_matches_node"], young["last_range_checked"]), (True, True, 109))
+        self.assertEqual((old["registry_root_matches_node"], old["last_range_checked"], old["registry_root_current"]), (False, None, False))
+
+    def test_follower_is_null_only_when_no_row_is_checked(self):
+        m = self.run_feed(Chain([log(12, 0, g.EXEC_SIG, H(99), "0xaa")]))
+        self.assertIsNone(m["follower"]["registry_root_matches_node"])
+
+    def test_scan_clamps_to_the_head_a_lagging_backend_reports(self):
+        chain = Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa")])
+        asked = []
+
+        def rpc(url, method, params, timeout=4):
+            if method == "eth_getLogs":
+                to = int(params[0]["toBlock"], 16)
+                asked.append(to)
+                if to > 24:
+                    raise RuntimeError("eth_getLogs: {'code': -32602, 'message': 'block range extends beyond current head block: requested %d, head 24'}" % to)
+            return chain.rpc(url, method, params, timeout)
+        g.rpc = rpc
+        self.feed.step()
+        self.assertEqual((asked, self.feed.state["l1_up"], self.feed.state["l1_block_read"]), ([29, 24], True, 24))
 
     def test_true_batch_count_and_checked_window_past_the_fetch_cap(self):
         self.run_feed(Chain([log(12, 0, g.EXEC_SIG, root(109), "0xaa"), log(15, 0, g.EXEC_SIG, root(119), "0xbb")]))

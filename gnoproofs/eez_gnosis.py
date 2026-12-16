@@ -1,6 +1,7 @@
 """Gnosis Chain batches in the EEZ registry on Sepolia: registry logs mapped onto the Gnosis ranges the tracker knows."""
 import functools
 import json
+import re
 import time
 import threading
 import traceback
@@ -89,9 +90,17 @@ class Feed:
         if n > head:
             return
         to = min(head, n + step - 1)
-        flt = {"address": c["registry"], "fromBlock": hex(n), "toBlock": hex(to),
-               "topics": [[topic(EXEC_SIG), topic(ROOT_SIG)], "0x%064x" % int(c["rollup_id"])]}
-        logs = rpc(url, "eth_getLogs", [flt], timeout=20)
+        for retry in (True, False):
+            flt = {"address": c["registry"], "fromBlock": hex(n), "toBlock": hex(to),
+                   "topics": [[topic(EXEC_SIG), topic(ROOT_SIG)], "0x%064x" % int(c["rollup_id"])]}
+            try:
+                logs = rpc(url, "eth_getLogs", [flt], timeout=20)
+                break
+            except RuntimeError as e:
+                m = re.search(r"head block: requested \d+, head (\d+)", str(e))
+                if not (retry and m and n <= int(m.group(1)) < to):
+                    raise
+                to = int(m.group(1))  # lagging backend: ask up to its head
         stamps, rows, root0, failed = {}, [], None, None
         have = db.execute("SELECT 1 FROM eez_gnosis_kv WHERE name='root0'").fetchone() or db.execute("SELECT 1 FROM eez_gnosis_event").fetchone()
         for lg in sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x["logIndex"], 16))):
@@ -207,9 +216,12 @@ def model(db, cfg, state, from_block=None, limit=100, node_head=None, fetch=None
     checked = next((r["last"] for r in rows if r["node_match"] is not None), None)
     reg = state.get("registry_root")
     top = rows[0] if rows else None
+    cur = bool(top and top["kind"] == "batch" and top["root_after"] == reg and top["node_match"] is not None)
+    seen = next((i for i, r in enumerate(rows) if r["node_match"] is not None), None)
+    verdict = top["node_match"] if cur else None if seen is None else not any(r["node_match"] is False for r in rows[:seen + 1])
     read, l1 = state.get("l1_block_read"), state.get("l1_head")
     follower = {"block_source": "Lighthouse, Engine API newPayload", "node_head": node_head, "registry_root": reg,
-                "registry_root_matches_node": top["node_match"] if top and top["kind"] == "batch" and top["root_after"] == reg else None,
+                "registry_root_matches_node": verdict, "registry_root_current": cur,
                 "l1_block_read": read, "l1_head": l1, "behind_l1_blocks": l1 - read if l1 is not None and read is not None else None,
                 "last_range_checked": checked, "matches": ok, "mismatches": bad, "checked": ok + bad}
     tpl = c.get("explorer_tx")

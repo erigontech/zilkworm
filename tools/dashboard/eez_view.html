@@ -172,7 +172,7 @@ function figures(){
   put("tGas", g != null ? [fmt(g / 1e6, 2), h("small", null, "M gas")] : "–", g != null ? "median, one registry transaction" : null);
   const m = f.registry_root_matches_node;
   put("tFol", m === true ? "Matches" : m === false ? "Differs" : "–", f.last_range_checked != null
-    ? `registry root ${m === false ? "differs from" : "equals"} the node's, through block ${int(f.last_range_checked)}` : null);
+    ? `${f.registry_root_current === false ? "accepted ranges" : "registry root"} ${m === false ? "differ from" : f.registry_root_current === false ? "match" : "equals"} the node's, through block ${int(f.last_range_checked)}` : null);
 }
 
 // ---------- accepted ranges
